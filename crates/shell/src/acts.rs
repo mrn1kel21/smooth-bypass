@@ -13,7 +13,6 @@ use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
 use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::RECT;
 
 /// Where an action was started.
 #[derive(Clone, Copy)]
@@ -26,12 +25,6 @@ pub struct At {
 }
 
 impl App {
-    pub fn show_desktop(&mut self) {
-        self.close(false);
-        if !taskbar::toggle_desktop() {
-            self.say(tr("Show desktop"), tr("That did not work"));
-        }
-    }
     pub fn act(&mut self, a: Act, at: At) {
         // A menu is gone once something was chosen from it.
         if at.slot == Slot::Menu {
@@ -44,7 +37,52 @@ impl App {
                 if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i))) {
                     self.close(false);
                 }
-                self.open_menu(What::Menu(m), at.monitor, at.x, at.y)
+                let (mx, my) = match &m {
+                    Menu::Vpn if matches!(at.slot, Slot::Bar(_)) => {
+                        let y = if self.st.cfg.bar.edge == smooth_core::config::Edge::Top {
+                            at.from.bottom()
+                        } else {
+                            at.from.y
+                        };
+                        let x = at.from.cx();
+                        self.vpn_anchor = Some((at.monitor, x, y));
+                        (x, y)
+                    }
+                    Menu::Vpn | Menu::VpnGroup(_, _) => match self.vpn_anchor {
+                        Some((mon, x, y)) if mon == at.monitor => (x, y),
+                        _ => (at.x, at.y),
+                    },
+                    Menu::Zapret if matches!(at.slot, Slot::Bar(_)) => {
+                        let y = if self.st.cfg.bar.edge == smooth_core::config::Edge::Top {
+                            at.from.bottom()
+                        } else {
+                            at.from.y
+                        };
+                        let x = at.from.cx();
+                        self.zapret_anchor = Some((at.monitor, x, y));
+                        (x, y)
+                    }
+                    Menu::Zapret => match self.zapret_anchor {
+                        Some((mon, x, y)) if mon == at.monitor => (x, y),
+                        _ => (at.x, at.y),
+                    },
+                    Menu::TgProxy if matches!(at.slot, Slot::Bar(_)) => {
+                        let y = if self.st.cfg.bar.edge == smooth_core::config::Edge::Top {
+                            at.from.bottom()
+                        } else {
+                            at.from.y
+                        };
+                        let x = at.from.cx();
+                        self.tg_anchor = Some((at.monitor, x, y));
+                        (x, y)
+                    }
+                    Menu::TgProxy => match self.tg_anchor {
+                        Some((mon, x, y)) if mon == at.monitor => (x, y),
+                        _ => (at.x, at.y),
+                    },
+                    _ => (at.x, at.y),
+                };
+                self.open_menu(What::Menu(m), at.monitor, mx, my)
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
@@ -128,14 +166,8 @@ impl App {
                 self.close(false);
                 wins::activate(h);
             }
-            Act::ShowDesktop => self.show_desktop(),
             Act::CloseWindow(h) => {
                 wins::close(h);
-                self.st.wins.retain(|x| x.hwnd != h);
-                self.st.switch.retain(|x| *x != h);
-                self.switch_all.retain(|x| *x != h);
-                self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                self.dirty |= topic::ALL;
                 self.after(Tick::Windows, 200);
             }
 
@@ -222,7 +254,7 @@ impl App {
             }
             Act::NoteDismiss(id) => self.dismiss(id),
             Act::NotesClear => {
-                self.to.notes(notify::Cmd::Clear);
+                let _ = self.to.notes.send(notify::Cmd::Clear);
                 self.st.notes.clear();
                 self.st.toast = None;
                 self.dirty |= topic::NOTES;
@@ -273,12 +305,8 @@ impl App {
             Act::Wifi(on) => {
                 self.st.net.wifi = Some(on);
                 let _ = self.to.net.send(net::Cmd::WifiPower(on));
-                if on {
-                    self.after(Tick::Rescan, 0);
-                }
                 self.dirty |= topic::NET;
             }
-            Act::RefreshWifi => self.after(Tick::Rescan, 0),
             Act::Bluetooth(on) => {
                 self.st.net.bluetooth = Some(on);
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
@@ -321,13 +349,14 @@ impl App {
                 self.dirty |= topic::SOUND;
             }
             Act::Mode(m) => {
-                self.st.mode = Some(m);
-                let _ = self.to.power.send(power::Pick::Mode(m));
+                power::set_mode(m);
+                self.st.mode = power::mode();
                 self.dirty |= topic::POWER;
             }
             Act::Plan(id) => {
-                self.st.plans.iter_mut().for_each(|p| p.active = p.id == id);
-                let _ = self.to.power.send(power::Pick::Plan(id));
+                power::set_plan(id);
+                self.st.plans = power::plans();
+                self.st.mode = power::mode();
                 self.dirty |= topic::POWER;
             }
 
@@ -384,17 +413,11 @@ impl App {
                 self.st.autostart = crate::install::autostart();
                 self.dirty |= topic::VIEW;
             }
-            Act::Claude(to) => {
-                let done = if to == Claude::Code { crate::install::claude_setup() } else { crate::install::claude_undo() };
-                match &done {
-                    Ok(()) if to == Claude::Code => self.say("Claude Code", tr("Connected. The limits appear after its next answer.")),
-                    Ok(()) => {}
-                    Err(e) => self.say(tr("That did not work"), e),
+            Act::ClaudeSetup => {
+                match crate::install::claude_setup() {
+                    Ok(()) => self.say("Claude Code", tr("Connected. The limits appear after its next answer.")),
+                    Err(e) => self.say(tr("That did not work"), &e),
                 }
-                if done.is_ok() || to == Claude::Off {
-                    self.set(|c| c.ai.claude = to != Claude::Off);
-                }
-                self.after(Tick::Limits, 0);
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
@@ -411,6 +434,157 @@ impl App {
                 crate::pick::colour(&self.link);
             }
             Act::Quit => self.quit(),
+            Act::VpnToggle => {
+                if self.vpn.is_running() {
+                    self.vpn.disconnect();
+                    self.sync_vpn_ui();
+                    self.say("VPN", "Отключено");
+                } else if !self.vpn.has_xray() {
+                    self.say("VPN", tr("Xray is not installed — download it in Bypass settings"));
+                } else {
+                    let idx = self.vpn.active_index.unwrap_or(0);
+                    let sys_proxy = self.st.cfg.vpn.system_proxy;
+                    match self.vpn.connect(idx, sys_proxy) {
+                        Ok(()) => {
+                            let name = self.vpn.servers.get(idx).map(|s| s.name.clone()).unwrap_or_default();
+                            self.sync_vpn_ui();
+                            self.say("VPN", &name);
+                        }
+                        Err(e) => self.say("VPN", &e),
+                    }
+                }
+            }
+            Act::VpnPick(idx) => {
+                if let Some(name) = self.vpn.servers.get(idx).map(|s| s.name.clone()) {
+                    self.set(|c| c.vpn.last_server = name.clone());
+                    self.vpn.active_index = Some(idx);
+                    if self.vpn.is_running() {
+                        let sys_proxy = self.st.cfg.vpn.system_proxy;
+                        match self.vpn.connect(idx, sys_proxy) {
+                            Ok(()) => self.say("VPN", &name),
+                            Err(e) => self.say("VPN", &e),
+                        }
+                    }
+                    self.sync_vpn_ui();
+                }
+            }
+            Act::VpnRefresh => {
+                // Сохраняем ссылку, даже если пользователь ещё не убрал курсор из поля ввода
+                self.commit_field();
+                let url = self.st.cfg.vpn.subscription_url.trim().to_string();
+                if url.is_empty() {
+                    self.say("VPN", tr("Enter a subscription URL in Bypass settings"));
+                } else {
+                    match self.vpn.refresh_subscription(&url) {
+                        Ok(n) => {
+                            self.sync_vpn_ui();
+                            self.say("VPN", &format!("{}: {n}", tr("Updated")));
+                        }
+                        Err(e) => self.say("VPN", &e),
+                    }
+                }
+            }
+            Act::ZapretToggle => {
+                if self.zapret.is_running() {
+                    self.zapret.stop();
+                    self.sync_zapret_ui();
+                    self.say("Zapret", "Отключено");
+                } else {
+                    if self.zapret.configs.is_empty() {
+                        let _ = self.zapret.scan();
+                    }
+                    let idx = self.zapret.active_index.unwrap_or(0);
+                    match self.zapret.start(idx) {
+                        Ok(()) => {
+                            let label = self.zapret.configs.get(idx).map(|c| c.label.clone()).unwrap_or_default();
+                            self.sync_zapret_ui();
+                            self.say("Zapret", &label);
+                        }
+                        Err(e) => self.say("Zapret", &e),
+                    }
+                }
+            }
+            Act::ZapretPick(idx) => {
+                if let Some(cfg) = self.zapret.configs.get(idx).cloned() {
+                    self.set(|c| c.zapret.last_config = cfg.file_name.clone());
+                    self.zapret.active_index = Some(idx);
+                    if self.zapret.is_running() {
+                        match self.zapret.start(idx) {
+                            Ok(()) => self.say("Zapret", &cfg.label),
+                            Err(e) => self.say("Zapret", &e),
+                        }
+                    }
+                    self.sync_zapret_ui();
+                }
+            }
+            Act::ChooseZapretDir => {
+                self.commit_field();
+                jobs::choose_zapret_dir(&self.link);
+            }
+            Act::ZapretSettings => {
+                self.commit_field();
+                if let Err(e) = self.zapret.open_service() {
+                    self.say("Zapret", &e);
+                }
+            }
+            Act::InstallXray => {
+                if !self.st.vpn.installing {
+                    self.st.vpn.installing = true;
+                    self.dirty |= topic::VIEW;
+                    self.say("VPN", tr("Downloading Xray…"));
+                    jobs::install_xray(&self.link);
+                }
+            }
+            Act::InstallZapret => {
+                if !self.st.zapret.installing {
+                    self.zapret.stop();
+                    self.sync_zapret_ui();
+                    self.st.zapret.installing = true;
+                    self.dirty |= topic::VIEW;
+                    self.say("Zapret", tr("Downloading Zapret…"));
+                    jobs::install_zapret(&self.link);
+                }
+            }
+            Act::TgToggle => {
+                if self.tg.is_running() {
+                    self.tg.stop();
+                    self.sync_tg_ui();
+                    self.say("TG WS", "Отключено");
+                } else if !self.tg.has_exe() {
+                    self.say("TG WS", tr("TG WS Proxy is not installed — download it in Bypass settings"));
+                } else {
+                    let port = self.st.cfg.tg.port;
+                    let secret = self.st.cfg.tg.secret.clone();
+                    let default_domains = self.st.cfg.tg.default_domains;
+                    match self.tg.start(port, &secret, default_domains) {
+                        Ok(()) => {
+                            self.sync_tg_ui();
+                            self.say("TG WS", &format!("127.0.0.1:{port}"));
+                        }
+                        Err(e) => self.say("TG WS", &e),
+                    }
+                }
+            }
+            Act::TgOpen => {
+                let link = smooth_core::tg::tg_link(self.st.cfg.tg.port, &self.st.cfg.tg.secret);
+                self.act(Act::Url(link), at);
+            }
+            Act::TgCopyLink => {
+                let link = smooth_core::tg::tg_link(self.st.cfg.tg.port, &self.st.cfg.tg.secret);
+                if self.copy(&link) {
+                    self.say("TG WS", tr("Proxy link copied"));
+                }
+            }
+            Act::InstallTgProxy => {
+                if !self.st.tg.installing {
+                    self.tg.stop();
+                    self.sync_tg_ui();
+                    self.st.tg.installing = true;
+                    self.dirty |= topic::VIEW;
+                    self.say("TG WS", tr("Downloading TG WS Proxy…"));
+                    jobs::install_tg(&self.link);
+                }
+            }
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
                 pids.dedup();
@@ -485,7 +659,7 @@ impl App {
     }
     fn dismiss(&mut self, id: u32) {
         if id != 0 {
-            self.to.notes(notify::Cmd::Remove(id));
+            let _ = self.to.notes.send(notify::Cmd::Remove(id));
             self.st.notes.retain(|n| n.id != id);
         }
         if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {
@@ -496,14 +670,13 @@ impl App {
     fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
         // Keyboard users can have their pointer on an entirely different monitor.
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
-            let point = |x: f32, y: f32| (screen.m.x + (x * screen.scale).round() as i32, screen.m.y + (y * screen.scale).round() as i32);
-            let (x, y) = point(at.x, at.y);
-            let ((left, top), (right, bottom)) = (point(at.from.x, at.from.y), point(at.from.right(), at.from.bottom()));
+            let x = screen.m.x + (at.x * screen.scale).round() as i32;
+            let y = screen.m.y + (at.y * screen.scale).round() as i32;
             // Some programs open their menu with the left button too.
             if c == tray::Click::Right || self.shown.panel.is_none() {
                 self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
             }
-            tray::click(&t, c, x, y, RECT { left, top, right, bottom });
+            tray::click(&t, c, x, y);
         }
     }
     pub fn copy(&self, t: &str) -> bool {
@@ -535,10 +708,9 @@ impl App {
             Field::Search | Field::Filter | Field::Clips => {}
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
+                let Some(e) = quickadd::parse(&text, today) else { return };
                 // On another day's page a day has to be named only to mean a different one.
-                let page = if f == Field::Agenda { self.st.day } else { today };
-                let Some(e) = quickadd::parse(&text, today, page) else { return };
-                let day = e.day;
+                let day = if f == Field::Agenda && e.day == today { self.st.day } else { e.day };
                 match (f, e.minutes) {
                     (Field::Todo, None) => {
                         self.st.todos.push(Todo { text: e.title, done: false, day });
@@ -608,6 +780,21 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::VpnUrl => {
+                self.commit_field();
+                self.set_field(None);
+                if !self.st.cfg.vpn.subscription_url.is_empty() {
+                    self.say("VPN", tr("Subscription URL saved"));
+                }
+            }
+            Field::ZapretDir => {
+                self.apply_zapret_dir(text);
+                self.set_field(None);
+            }
+            Field::TgPort => {
+                self.commit_field();
+                self.set_field(None);
+            }
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -621,6 +808,32 @@ impl App {
                 // A pasted address of the profile is fine too.
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
+            }
+            Field::VpnUrl => {
+                let url = t.trim().to_string();
+                if url != self.st.cfg.vpn.subscription_url {
+                    self.set(|c| c.vpn.subscription_url = url);
+                }
+            }
+            Field::ZapretDir => self.apply_zapret_dir(t),
+            Field::TgPort => {
+                if let Some(port) = t.parse::<u16>().ok().filter(|p| *p > 0) {
+                    if port != self.st.cfg.tg.port {
+                        let was_on = self.tg.is_running();
+                        self.set(|c| c.tg.port = port);
+                        if was_on {
+                            let secret = self.st.cfg.tg.secret.clone();
+                            let dd = self.st.cfg.tg.default_domains;
+                            if let Err(e) = self.tg.start(port, &secret, dd) {
+                                self.say("TG WS", &e);
+                            }
+                            self.sync_tg_ui();
+                        }
+                    }
+                } else {
+                    self.st.drafts.insert(Field::TgPort, TextBox::new(&self.st.cfg.tg.port.to_string()));
+                    self.dirty |= topic::EDIT;
+                }
             }
             _ => {}
         }

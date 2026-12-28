@@ -54,7 +54,14 @@ fn main() {
         }
     };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    smooth_core::i18n::set_language(util::system_look().language);
+    let look = util::system_look();
+    smooth_core::i18n::set_lang(if look.russian {
+        smooth_core::i18n::Lang::Ru
+    } else if look.polish {
+        smooth_core::i18n::Lang::Pl
+    } else {
+        smooth_core::i18n::Lang::En
+    });
     match first {
         "" | "--try" => run(first == "--try"),
         "--render" => {
@@ -65,6 +72,7 @@ fn main() {
         }
         "--guard" => guard::detach(arg(1).parse().unwrap_or(0)),
         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
+        taskbar::PLACE => taskbar::place(&args[1..]),
         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3.min(args.len())..]),
         "--restore" => taskbar::restore(),
         "--quit" => {

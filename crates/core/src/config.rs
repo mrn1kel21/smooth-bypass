@@ -55,6 +55,7 @@ choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
+choice!(Lang { Auto, En, Pl, Ru });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
 
@@ -104,25 +105,12 @@ pub enum Island {
     ScreenTime,
     Wallpaper,
     Tray,
-    ShowDesktop,
+    Vpn,
 }
 
 impl Island {
-    pub const ALL: &'static [Island] = &[
-        Island::Status,
-        Island::Pill,
-        Island::Apps,
-        Island::Memory,
-        Island::Cpu,
-        Island::Disk,
-        Island::Network,
-        Island::Ai,
-        Island::Github,
-        Island::ScreenTime,
-        Island::Wallpaper,
-        Island::Tray,
-        Island::ShowDesktop,
-    ];
+    pub const ALL: &'static [Island] =
+        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray, Island::Vpn];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -142,13 +130,15 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub vpn: VpnCfg,
+    pub zapret: ZapretCfg,
+    pub tg: TgProxyCfg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
-    /// `auto`, or the code of one of the languages in `i18n`.
-    pub language: String,
+    pub language: Lang,
     pub name: String,
     pub size: Size,
     pub replace_taskbar: bool,
@@ -289,8 +279,6 @@ pub struct Feeds {
 pub struct Ai {
     /// Read what T3 Code knows.
     pub t3: bool,
-    /// Read what the Claude app and Claude Code tell.
-    pub claude: bool,
     pub codex: bool,
     /// Files and https addresses with numbers of one's own.
     pub sources: Vec<String>,
@@ -302,10 +290,33 @@ pub struct Ai {
     pub accounts: BTreeMap<String, Seat>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VpnCfg {
+    pub subscription_url: String,
+    pub last_server: String,
+    pub system_proxy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZapretCfg {
+    pub dir: String,
+    pub last_config: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TgProxyCfg {
+    pub port: u16,
+    pub secret: String,
+    pub default_domains: bool,
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
-            language: crate::i18n::AUTO.into(),
+            language: Lang::Auto,
             name: String::new(),
             size: Size::Normal,
             replace_taskbar: true,
@@ -316,7 +327,7 @@ impl Default for General {
             clock: Clock::Auto,
             week_starts_monday: true,
             welcomed: false,
-            updates: true,
+            updates: false,
         }
     }
 }
@@ -340,7 +351,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Status, Pill, Vpn, Apps, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -392,7 +403,33 @@ impl Default for Feeds {
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { t3: true, claude: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+        Self { t3: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+    }
+}
+impl Default for VpnCfg {
+    fn default() -> Self {
+        Self {
+            subscription_url: String::new(),
+            last_server: String::new(),
+            system_proxy: true,
+        }
+    }
+}
+impl Default for ZapretCfg {
+    fn default() -> Self {
+        Self {
+            dir: r"C:\zapret-discord-youtube-2.0.0".into(),
+            last_config: "general (ALT).bat".into(),
+        }
+    }
+}
+impl Default for TgProxyCfg {
+    fn default() -> Self {
+        Self {
+            port: 1443,
+            secret: String::new(),
+            default_domains: false,
+        }
     }
 }
 impl Ai {
@@ -435,19 +472,14 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            vpn: section(&t, "vpn"),
+            zapret: section(&t, "zapret"),
+            tg: section(&t, "tg"),
         };
         c.repair();
         c
     }
-    /// Does anything need the notifications of other programs? If not, nobody reads them.
-    pub fn reads_notifications(&self) -> bool {
-        self.home.notifications || self.alerts.in_pill || self.alerts.codes
-    }
     pub fn repair(&mut self) {
-        // A language this version does not have, from a newer one or a typo, follows the system.
-        if crate::i18n::find(&self.general.language).is_none() {
-            self.general.language = crate::i18n::AUTO.into();
-        }
         let mut seen = std::collections::HashSet::new();
         self.bar.order.retain(|i| seen.insert(*i));
         for (must, at) in [(Island::Pill, self.bar.order.len() / 2), (Island::Status, 0), (Island::Apps, usize::MAX)] {
@@ -462,6 +494,9 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        if self.tg.port == 0 {
+            self.tg.port = 1443;
+        }
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
@@ -498,8 +533,6 @@ mod tests {
         c.bar.pins = Some(vec!["a".into()]);
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
-        assert!(!c.bar.order.contains(&Island::ShowDesktop));
-        c.bar.order.push(Island::ShowDesktop);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 
@@ -519,15 +552,6 @@ mod tests {
         c.bar.toggle_tray_pin("app:chat:1");
         assert_eq!(c.bar.order.last(), Some(&Island::Tray));
         assert_eq!(c.bar.order.iter().filter(|i| **i == Island::Tray).count(), 1);
-    }
-    #[test]
-    fn languages_round_trip() {
-        for lang in ["auto", "en", "pl", "ru"] {
-            let c = Config::parse(&format!("[general]\nlanguage = \"{lang}\"\n"));
-            assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
-            assert_eq!(c.general.language, lang);
-        }
-        assert_eq!(Config::parse("[general]\nlanguage = \"unknown\"\n").general.language, "auto");
     }
     #[test]
     fn one_bad_value_costs_one_value() {

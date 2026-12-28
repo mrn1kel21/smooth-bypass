@@ -29,17 +29,6 @@ pub struct Cx<'a> {
 }
 
 const TILE: f32 = 480.0;
-/// Where strip `i` begins and how high it is. It ends on a whole pixel, or two strips would share one,
-/// and what is translucent would show a line there.
-fn strip(i: i32, total: f32, k: f32) -> (f32, f32) {
-    let tile = tile(k);
-    let y = i as f32 * tile;
-    // A hair less than whole pixels, as layers round up.
-    (y, (tile - 0.01 / k).min(total - y).max(1.0))
-}
-fn tile(k: f32) -> f32 {
-    (TILE * k).round() / k
-}
 /// How much an icon grows right under the pointer.
 const GROWTH: f32 = 1.4;
 
@@ -93,10 +82,9 @@ impl Body {
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
-        let tile = tile(k);
-        let last = ((self.total / tile).ceil() as i32 - 1).max(0);
-        let from = (((self.scroll - tile * 0.5) / tile).floor() as i32).clamp(0, last);
-        let to = (((self.scroll + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
+        let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
+        let to = (((self.scroll + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
         let kids = self.scroller.Children()?;
         self.strips.retain(|i, l| {
             let keep = (from - !again as i32..=to + !again as i32).contains(i);
@@ -109,7 +97,8 @@ impl Body {
             if self.strips.contains_key(&i) && !again {
                 continue;
             }
-            let (y, h) = strip(i, self.total, k);
+            let y = i as f32 * TILE;
+            let h = TILE.min(self.total - y).max(1.0);
             let fresh = !self.strips.contains_key(&i);
             if fresh {
                 self.strips.insert(i, cx.gfx.layer()?);
@@ -199,7 +188,7 @@ impl Body {
         // Show for a moment where we are.
         self.mark(cx.scale, spring)?;
         let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
-        for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
+        for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.45)] {
             a.InsertKeyFrame(t, v)?;
         }
         a.SetDuration(smooth_compose::glass::span(Duration::from_millis(900)))?;
@@ -211,6 +200,24 @@ impl Body {
         self.paint(cx, w, false)?;
         glide(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
         self.mark(cx.scale, None)
+    }
+    fn thumb_rect(&self) -> Option<(f32, f32)> {
+        let lim = self.limit();
+        if lim <= 0.0 {
+            return None;
+        }
+        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
+        let y = (self.area.h - h) * self.scroll / lim;
+        Some((y, h))
+    }
+    fn scroll_for_pointer(&self, local_y: f32, grab_offset: f32) -> f32 {
+        let lim = self.limit();
+        if lim <= 0.0 {
+            return 0.0;
+        }
+        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
+        let track = (self.area.h - h).max(1.0);
+        ((local_y - self.area.y - grab_offset).clamp(0.0, track) / track) * lim
     }
 }
 
@@ -341,6 +348,9 @@ impl Page {
                     }
                     // It must be in its place before it is seen for the first time.
                     b.mark(k, None)?;
+                    if b.limit() > 0.0 {
+                        let _ = b.thumb.SetOpacity(0.45);
+                    }
                     self.body = Some(b);
                 }
                 self.body.as_mut().unwrap().paint(cx, w, true)?;
@@ -756,6 +766,29 @@ impl Page {
             None => Ok(false),
         }
     }
+    /// Попадание по полосе скроллбара (берём удобную зону 12px вокруг 3px-ползунка).
+    pub fn hit_thumb(&self, x: f32, y: f32) -> Option<f32> {
+        let b = self.body.as_ref()?;
+        let (ty, th) = b.thumb_rect()?;
+        if x >= b.area.right() - 12.0 && x <= b.area.right() + 2.0 && y >= b.area.y && y <= b.area.bottom() {
+            let local_y = y - b.area.y;
+            if local_y >= ty && local_y <= ty + th {
+                Some(local_y - ty)
+            } else {
+                Some(th / 2.0)
+            }
+        } else {
+            None
+        }
+    }
+    /// Перемещение списка за ползунок (держим ползунок полностью видимым, пока тянем).
+    pub fn drag_thumb(&mut self, cx: &Cx, w: &What, local_y: f32, grab_offset: f32) -> Result<()> {
+        let Some(b) = self.body.as_mut().filter(|b| b.limit() > 0.0) else { return Ok(()) };
+        let to = b.scroll_for_pointer(local_y, grab_offset);
+        b.go(cx, w, to, None)?;
+        let _ = b.thumb.StopAnimation(h!("Opacity"));
+        b.thumb.SetOpacity(1.0)
+    }
 
     fn leave(&self, time: Duration) -> Result<()> {
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
@@ -884,24 +917,5 @@ impl Surface {
         let a = self.glass.tick(now).ok().flatten();
         let b = self.page.tick(now);
         self.old.iter().map(|o| o.1).chain(a).chain(b).min()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn strips_meet_without_sharing_a_pixel() {
-        for screen in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
-            for size in [0.88, 1.0, 1.14, 1.3] {
-                let k: f32 = screen * size;
-                for i in 0..20 {
-                    let (y, h) = strip(i, 1e5, k);
-                    let next = strip(i + 1, 1e5, k).0;
-                    assert_eq!((y * k).round() + (h * k).ceil(), (next * k).round(), "strip {i} at {k}");
-                    assert!(((y * k) - (y * k).round()).abs() < 0.01);
-                }
-            }
-        }
     }
 }

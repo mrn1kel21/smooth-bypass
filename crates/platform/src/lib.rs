@@ -22,6 +22,9 @@ pub mod util;
 pub mod wallpaper;
 pub mod web;
 pub mod wins;
+pub mod vpn;
+pub mod zapret;
+pub mod tg;
 
 use std::sync::Arc;
 

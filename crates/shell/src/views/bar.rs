@@ -6,9 +6,9 @@ use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
-use smooth_core::date::{countdown, minutes, Date};
+use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
-use smooth_core::i18n::{plural, span, tr, weekday_short};
+use smooth_core::i18n::{plural, tr, weekday_short};
 use smooth_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
@@ -76,11 +76,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = match i {
-            Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
-            Island::ShowDesktop => Some(s.label.clone()),
-            _ => None,
-        };
+        s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -92,8 +88,8 @@ fn detail(st: &State, i: Island) -> String {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
-            DiskShows::Free => format!("{}: {}", d.letter, tr("{} free").replace("{}", &bytes(d.free))),
-            DiskShows::Activity => format!("{}: {}", d.letter, tr("{} active").replace("{}", &percent(d.busy))),
+            DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
+            DiskShows::Activity => format!("{}: {} {}", d.letter, percent(d.busy), tr("active")),
         }),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
@@ -139,8 +135,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
-        Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
-        Island::Status | Island::Apps | Island::Tray => None,
+        Island::Status | Island::Apps | Island::Tray | Island::Vpn => None,
     }
 }
 
@@ -151,7 +146,7 @@ fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth
 }
 
 pub fn percent(v: f32) -> String {
-    smooth_core::i18n::percent((v.clamp(0.0, 1.0) * 100.0).round() as u32)
+    format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as u32)
 }
 pub fn load_color(c: &Palette, v: f32) -> Color {
     if v > 0.92 {
@@ -179,7 +174,7 @@ pub fn limit(ai: &Ai, used: f32) -> String {
     }
 }
 pub fn speed(v: f64) -> String {
-    format!("{}{}", bytes(v as u64), tr("/s"))
+    format!("{}/s", bytes(v as u64))
 }
 
 fn gauge(f: &mut Flow, v: f32, glyph: char) {
@@ -267,7 +262,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
-        Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
         Island::Status => {
             f.gap(6.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -307,7 +301,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.gap(8.0);
                     f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
                     f.gap(3.0);
-                    f.sized(&smooth_core::i18n::percent(b.percent), "88%", 12.5, 400, c.dim);
+                    f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
                 }
             });
             let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
@@ -440,6 +434,103 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.gap(5.0);
             return;
         }
+        Island::Vpn => {
+            use smooth_core::tg::TgStatus;
+            use smooth_core::vpn::VpnStatus;
+            use smooth_core::zapret::ZapretStatus;
+
+            f.x = 0.0;
+            f.gap(4.0);
+
+            // 1. Левая часть: VPN
+            let vpn_from = f.x;
+            let vpn_on = st.vpn.status == VpnStatus::On;
+            let vpn_col = match st.vpn.status {
+                VpnStatus::On => c.accent,
+                VpnStatus::Connecting => c.warn,
+                VpnStatus::Off => c.dim,
+            };
+            f.gap(9.0);
+            f.icon(g::SHIELD, 15.0, vpn_col);
+            f.gap(6.0);
+            f.text("VPN", 12.5, 600, if vpn_on { c.text } else { c.dim });
+            f.gap(9.0);
+            let vpn_rect = rect(vpn_from, 4.0, f.x - vpn_from, f.h - 8.0);
+            if let Some(ui) = &mut f.ui {
+                let label = match st.vpn.status {
+                    VpnStatus::On => "VPN: ON",
+                    VpnStatus::Connecting => "VPN: ...",
+                    VpnStatus::Off => "VPN: OFF",
+                };
+                let tip = st
+                    .vpn
+                    .active
+                    .and_then(|idx| st.vpn.servers.iter().find(|s| s.0 == idx))
+                    .map(|s| s.1.clone())
+                    .unwrap_or_else(|| "VPN".into());
+                let s = ui.spot(vpn_rect, label, 16.0, Act::VpnToggle);
+                s.alt = Act::Open(What::Menu(Menu::Vpn));
+                s.detail = tip.clone();
+                s.tip = Some(tip);
+            }
+
+            // Разделитель 1
+            f.gap(2.0);
+            f.add(1.0, |ui, r| {
+                ui.p.fill(rect(r.x, 10.0, 1.0, r.h - 20.0), 0.0, c.line);
+            });
+            f.gap(2.0);
+
+            // 2. Средняя часть: Zapret (только иконка)
+            let zap_from = f.x;
+            let zap_on = st.zapret.status == ZapretStatus::On;
+            let zap_col = if zap_on { c.accent } else { c.dim };
+            f.gap(9.0);
+            f.icon(g::BOLT, 15.0, zap_col);
+            f.gap(9.0);
+            let zap_rect = rect(zap_from, 4.0, f.x - zap_from, f.h - 8.0);
+            if let Some(ui) = &mut f.ui {
+                let label = if zap_on { "Zapret: ON" } else { "Zapret: OFF" };
+                let tip = st
+                    .zapret
+                    .active
+                    .and_then(|idx| st.zapret.configs.iter().find(|c| c.0 == idx))
+                    .map(|c| format!("Zapret: {}", c.1))
+                    .unwrap_or_else(|| "Zapret".into());
+                let s = ui.spot(zap_rect, label, 16.0, Act::ZapretToggle);
+                s.alt = Act::Open(What::Menu(Menu::Zapret));
+                s.detail = tip.clone();
+                s.tip = Some(tip);
+            }
+
+            // Разделитель 2
+            f.gap(2.0);
+            f.add(1.0, |ui, r| {
+                ui.p.fill(rect(r.x, 10.0, 1.0, r.h - 20.0), 0.0, c.line);
+            });
+            f.gap(2.0);
+
+            // 3. Правая часть: Telegram WS Proxy (белый самолётик + WS)
+            let tg_from = f.x;
+            let tg_on = st.tg.status == TgStatus::On;
+            f.gap(9.0);
+            f.icon(g::SEND, 14.0, if tg_on { c.text } else { c.dim });
+            f.gap(5.0);
+            f.text("WS", 12.0, 600, if tg_on { c.accent } else { c.dim });
+            f.gap(9.0);
+            let tg_rect = rect(tg_from, 4.0, f.x - tg_from, f.h - 8.0);
+            if let Some(ui) = &mut f.ui {
+                let label = if tg_on { "TG WS: ON" } else { "TG WS: OFF" };
+                let tip = format!("TG WS: 127.0.0.1:{}", st.cfg.tg.port);
+                let s = ui.spot(tg_rect, label, 16.0, Act::TgToggle);
+                s.alt = Act::Open(What::Menu(Menu::TgProxy));
+                s.detail = tip.clone();
+                s.tip = Some(tip);
+            }
+
+            f.gap(4.0);
+            return;
+        }
         _ => {}
     }
     f.gap(14.0);
@@ -474,7 +565,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
-            let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows")) };
+            let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"], ["окно", "окна", "окон"])) };
             let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(name.clone());
@@ -575,8 +666,8 @@ fn pill(f: &mut Flow, st: &State) {
             let n = list.len() as u64;
             let title = match n {
                 1 => a.title.clone(),
-                _ if waits => plural(n, "agent waits for you", "agents wait for you"),
-                _ => plural(n, "agent at work", "agents at work"),
+                _ if waits => plural(n, "agent waits for you", "agents wait for you", ["agent czeka na Ciebie", "agenci czekają na Ciebie", "agentów czeka na Ciebie"], ["агент ждёт вас", "агента ждут вас", "агентов ждут вас"]),
+                _ => plural(n, "agent at work", "agents at work", ["agent pracuje", "agenci pracują", "agentów pracuje"], ["агент работает", "агента работают", "агентов работают"]),
             };
             let w = f.sh.measure(&title, 13.0, 600, None).0.ceil() + 2.0;
             f.add(w.clamp(60.0, 230.0), |ui, r| {
@@ -660,10 +751,24 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(13.0);
             let body = n.body.replace('\n', " · ");
-            let w = f.sh.measure(&n.title, 13.5, 600, None).0.max(f.sh.measure(&body, 12.5, 400, None).0).clamp(150.0, 330.0).ceil() + 2.0;
+            let (flag, clean_body) = smooth_core::vpn::strip_flag(&body);
+            let flag_w = if flag.is_some() { 24.0 } else { 0.0 };
+            let w = f
+                .sh
+                .measure(&n.title, 13.5, 600, None)
+                .0
+                .max(f.sh.measure(clean_body, 12.5, 400, None).0 + flag_w)
+                .clamp(150.0, 330.0)
+                .ceil()
+                + 2.0;
             f.add(w, |ui, r| {
                 ui.text(if n.title.is_empty() { &n.app } else { &n.title }, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
-                ui.text(if body.is_empty() { &n.app } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
+                let mut sub = rect(r.x, 31.0, r.w, 18.0);
+                if let Some(code) = flag {
+                    super::menu::draw_flag(ui, rect(sub.x, sub.cy() - 6.0, 18.0, 12.0), code);
+                    sub.cut_left(24.0);
+                }
+                ui.text(if clean_body.is_empty() { &n.app } else { clean_body }, sub, 12.5, 400, c.dim);
             });
             f.gap(8.0);
             f.add(30.0, |ui, r| {
@@ -718,15 +823,16 @@ fn pill(f: &mut Flow, st: &State) {
             f.sized(&percent(v), "100%", 13.0, 600, c.text);
             f.gap(16.0);
         }
-        Pill::Next(start, title) => {
-            let min = (start - st.now + 59) / 60;
+        Pill::Next(i) => {
+            let e = &st.events[i];
+            let min = (e.start - st.now + 59) / 60;
             f.gap(16.0);
             f.icon(g::CALENDAR, 15.0, c.accent);
             f.gap(10.0);
-            let w = f.sh.measure(&title, 13.0, 600, None).0.min(210.0).ceil() + 1.0;
-            f.add(w, |ui, r| ui.text(&title, r, 13.0, 600, c.text));
+            let w = f.sh.measure(&e.title, 13.0, 600, None).0.min(210.0).ceil() + 1.0;
+            f.add(w, |ui, r| ui.text(&e.title, r, 13.0, 600, c.text));
             f.gap(8.0);
-            f.text(&if min > 0 { tr("in {}").replace("{}", &format!("{min} {}", tr("min"))) } else { tr("now").to_string() }, 12.5, 400, c.dim);
+            f.text(&if min > 0 { format!("{} {min} min", tr("in")) } else { tr("now").to_string() }, 12.5, 400, c.dim);
             f.gap(18.0);
         }
     }
@@ -750,7 +856,7 @@ pub fn code(ui: &mut Ui) {
     ui.icon_button(head.cut_right(24.0), g::CLOSE, tr("Close"), Act::Close);
     ui.p.icon(g::KEY, head.cut_left(18.0), 14.0, c.dim);
     head.cut_left(8.0);
-    ui.text(&tr("Code from {}").replace("{}", &k.from), head, 13.0, 400, c.dim);
+    ui.text(&format!("{} {}", tr("Code from"), k.from), head, 13.0, 400, c.dim);
     a.cut_top(16.0);
     let row = a.cut_top(60.0);
     let n = k.digits.chars().count();
@@ -771,14 +877,6 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn show_desktop_is_a_button_without_a_panel() {
-        use super::*;
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let st = State::new(Default::default(), look);
-        assert!(matches!(whole(&st, Island::ShowDesktop), Some((_, Act::ShowDesktop))));
-    }
-
     #[test]
     fn codes_are_split_in_half() {
         assert_eq!(super::spaced("482913"), "482 913");
