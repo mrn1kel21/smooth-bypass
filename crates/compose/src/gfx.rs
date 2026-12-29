@@ -1,20 +1,44 @@
 //! Devices shared by the whole process, and surfaces to paint on.
+use crate::effect::{source, Effect, MIXED};
 use crate::painter::{Painter, Shared};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ffi::c_void;
 use std::rc::Rc;
+use std::time::Duration;
 use windows::core::*;
 use windows::Foundation::Size;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
-use windows::Win32::Foundation::{HMODULE, POINT};
+
+use windows::Win32::Foundation::{E_FAIL, HMODULE, POINT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::IDCompositionDesktopDevice;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::WinRT::Composition::*;
+use windows::Win32::System::WinRT::{IActivationFactory, RoGetActivationFactory};
 use windows::UI::Composition::*;
+
 use windows_numerics::{Matrix3x2, Vector2};
+
+#[interface("22118adf-23f1-4801-bcfa-66cbf48cc51b")]
+unsafe trait ICompositorPartner: IUnknown {
+    unsafe fn iids(&self) -> HRESULT;
+    unsafe fn class_name(&self) -> HRESULT;
+    unsafe fn trust(&self) -> HRESULT;
+    unsafe fn create(&self, device: *mut c_void, callback: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT;
+}
+
+fn open_compositor() -> Result<Compositor> {
+    unsafe {
+        let f: IActivationFactory = RoGetActivationFactory(h!("Windows.UI.Composition.Compositor"))?;
+        let mut out = std::ptr::null_mut();
+        f.cast::<ICompositorPartner>()?.create(std::ptr::null_mut(), std::ptr::null_mut(), &Compositor::IID, &mut out).ok()?;
+        Type::from_abi(out)
+    }
+}
 
 pub struct Gfx {
     pub compositor: Compositor,
@@ -25,40 +49,51 @@ pub struct Gfx {
     pub shared: Rc<Shared>,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
+    mixer: OnceCell<CompositionEffectFactory>,
+    cutter: OnceCell<CompositionEffectFactory>,
 }
 
-/// Painting happens on the processor: a page is a few milliseconds of work, once, and every
-/// movement after that belongs to the system compositor. A device on the graphics card paints no
-/// faster and costs some 80 MB of driver memory, a dozen threads, and on laptops an awake card.
-fn d3d_device() -> Result<ID3D11Device> {
-    unsafe {
+// DWM animates the composed visuals. Use the default hardware adapter for
+// Direct2D page drawing as well, falling back if any interop step fails.
+fn graphics_device<T>(factory: &ID2D1Factory1, bind: impl Fn(&ID2D1Device) -> Result<T>) -> Result<(ID3D11Device, ID2D1Device, T)> {
+    let create = |kind| unsafe {
         let mut dev = None;
-        let mut last = Error::empty();
-        for kind in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
-            match D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None) {
-                Ok(()) => break,
-                Err(e) => last = e,
-            }
-        }
-        dev.ok_or(last)
-    }
+        D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
+        let d3d = dev.ok_or_else(|| Error::from(E_FAIL))?;
+        let d2d = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
+        let linked = bind(&d2d)?;
+        Ok::<_, Error>((d3d, d2d, linked))
+    };
+    create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))
 }
 
 impl Gfx {
     /// The calling thread needs a dispatcher queue.
     pub fn new() -> Result<Rc<Gfx>> {
         unsafe {
-            let compositor = Compositor::new()?;
+            let compositor = open_compositor().or_else(|_| Compositor::new())?;
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d3d = d3d_device()?;
-            let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
-            let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
+            let bridge = compositor.cast::<ICompositorInterop>()?;
+            let (d3d, device, surfaces) = graphics_device(&factory, |d| bridge.CreateGraphicsDevice(d))?;
+            Ok(Rc::new(Gfx {
+                compositor,
+                shared: Rc::new(Shared::new(&factory)?),
+                factory,
+                device: RefCell::new(device),
+                d3d: RefCell::new(d3d),
+                surfaces,
+                generation: Cell::new(1),
+                mixer: OnceCell::new(),
+                cutter: OnceCell::new(),
+            }))
         }
     }
     /// Only what is needed to measure text.
     pub fn fonts() -> Result<Shared> {
         unsafe { Shared::new(&D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?) }
+    }
+    pub fn device(&self) -> Option<IDCompositionDesktopDevice> {
+        self.compositor.cast().ok()
     }
     pub fn generation(&self) -> u64 {
         self.generation.get()
@@ -70,9 +105,8 @@ impl Gfx {
                 return false;
             }
             let made = (|| -> Result<()> {
-                let d3d = d3d_device()?;
-                let device = self.factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
-                self.surfaces.cast::<ICompositionGraphicsDeviceInterop>()?.SetRenderingDevice(&device)?;
+                let bridge = self.surfaces.cast::<ICompositionGraphicsDeviceInterop>()?;
+                let (d3d, device, ()) = graphics_device(&self.factory, |d| bridge.SetRenderingDevice(d))?;
                 *self.d3d.borrow_mut() = d3d;
                 *self.device.borrow_mut() = device;
                 Ok(())
@@ -91,6 +125,19 @@ impl Gfx {
                 d.Trim();
             }
         }
+    }
+    pub(crate) fn cutter(&self, from: &HSTRING, what: &HSTRING) -> Result<&CompositionEffectFactory> {
+        if self.cutter.get().is_none() {
+            let _ = self.cutter.set(self.compositor.CreateEffectFactory(&Effect::without(source(from)?, source(what)?))?);
+        }
+        self.cutter.get().ok_or_else(|| E_FAIL.into())
+    }
+    fn mixer(&self) -> Result<&CompositionEffectFactory> {
+        if self.mixer.get().is_none() {
+            let names: windows_collections::IIterable<HSTRING> = vec![MIXED.clone()].into();
+            let _ = self.mixer.set(self.compositor.CreateEffectFactoryWithProperties(&Effect::mix(source(FROM)?, source(TO)?), &names)?);
+        }
+        self.mixer.get().ok_or_else(|| E_FAIL.into())
     }
     pub fn layer(self: &Rc<Self>) -> Result<Layer> {
         Ok(Layer {
@@ -130,6 +177,20 @@ impl Gfx {
     }
 }
 
+const FROM: &HSTRING = h!("from");
+const TO: &HSTRING = h!("to");
+
+pub(crate) fn lay(b: &CompositionSurfaceBrush) -> Result<()> {
+    b.SetStretch(CompositionStretch::None)?;
+    b.SetHorizontalAlignmentRatio(0.0)?;
+    b.SetVerticalAlignmentRatio(0.0)
+}
+
+pub struct Held {
+    brush: CompositionSurfaceBrush,
+    size: (i32, i32),
+}
+
 /// A piece of painted content: one visual, one surface.
 pub struct Layer {
     pub visual: SpriteVisual,
@@ -143,15 +204,13 @@ pub struct Layer {
 impl Layer {
     /// Paint `w`×`h` DIPs at `scale`. The surface is reused while the size stays the same.
     pub fn paint(&self, w: f32, h: f32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<()> {
-        let px = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
+        let px = (whole(w * scale), whole(h * scale));
         unsafe {
             let mut slot = self.surface.borrow_mut();
             if slot.is_none() {
                 let s = self.gfx.surfaces.CreateDrawingSurface(Size { Width: px.0 as f32, Height: px.1 as f32 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
                 self.brush.SetSurface(&s)?;
-                self.brush.SetStretch(CompositionStretch::None)?;
-                self.brush.SetHorizontalAlignmentRatio(0.0)?;
-                self.brush.SetVerticalAlignmentRatio(0.0)?;
+                lay(&self.brush)?;
                 self.visual.SetBrush(&self.brush)?;
                 *slot = Some(s);
                 self.size.set(px);
@@ -174,6 +233,32 @@ impl Layer {
             Ok(())
         }
     }
+    pub fn hold(&self) -> Result<Option<Held>> {
+        let Some(s) = self.surface.take() else { return Ok(None) };
+        let brush = self.gfx.compositor.CreateSurfaceBrushWithSurface(&s)?;
+        lay(&brush)?;
+        Ok(Some(Held { brush, size: self.size.get() }))
+    }
+    pub fn mix(&self, from: Held, time: Duration, after: Duration) -> Result<()> {
+        let both = self.gfx.mixer()?.CreateBrush()?;
+        both.SetSourceParameter(FROM, &from.brush)?;
+        both.SetSourceParameter(TO, &self.brush)?;
+        let c = &self.gfx.compositor;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(0.0, 0.0)?;
+        a.InsertKeyFrame(after.as_secs_f32() / (after + time).as_secs_f32(), 0.0)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &c.CreateLinearEasingFunction()?)?;
+        a.SetDuration(crate::glass::span(after + time))?;
+        both.Properties()?.StartAnimation(MIXED, &a)?;
+        let (w, h) = self.size.get();
+        self.visual.SetSize(Vector2 { X: w.max(from.size.0) as f32, Y: h.max(from.size.1) as f32 })?;
+        self.visual.SetBrush(&both)
+    }
+    pub fn settle(&self) -> Result<()> {
+        let (w, h) = self.size.get();
+        self.visual.SetSize(Vector2 { X: w as f32, Y: h as f32 })?;
+        self.visual.SetBrush(&self.brush)
+    }
     /// Pixels that scale with the visual, for things that get magnified.
     pub fn stretch(&self) -> Result<()> {
         self.brush.SetStretch(CompositionStretch::Fill)
@@ -185,4 +270,10 @@ impl Layer {
     pub fn brush(&self) -> &CompositionSurfaceBrush {
         &self.brush
     }
+}
+
+const ROUNDING: f32 = 0.01;
+
+pub fn whole(px: f32) -> i32 {
+    (px - ROUNDING).ceil().max(1.0) as i32
 }

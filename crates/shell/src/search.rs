@@ -71,15 +71,24 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     v.push(if start { (g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.into(), false)) } else { (g::PIN, tr("Pin to Start"), Act::StartPin(id.into(), true)) });
     let bar = st.pins().iter().any(|p| p == id);
     v.push(if bar { (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into())) } else { (g::PIN, tr("Pin to the bar"), Act::Pin(id.into())) });
-    let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
-        Remove::No => vec![],
-        // Steam asks by itself, and the list of Windows has a button of its own.
-        Remove::Steam(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Uninstall(id.into()))],
-        Remove::List => vec![(g::DELETE, tr("Uninstall…"), Act::Url("ms-settings:appsfeatures".into()))],
-        Remove::Package(_) | Remove::Entry(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Open(What::Menu(Menu::Uninstall(id.into()))))],
+    let gone = if recycle_bin(id) {
+        vec![(g::DELETE, tr("Empty Recycle Bin"), Act::EmptyRecycleBin)]
+    } else {
+        match st.app(id).map_or(&Remove::No, |a| &a.remove) {
+            Remove::No => vec![],
+            // Steam asks by itself, and the list of Windows has a button of its own.
+            Remove::Steam(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Uninstall(id.into()))],
+            Remove::List => vec![(g::DELETE, tr("Uninstall…"), Act::Url("ms-settings:appsfeatures".into()))],
+            Remove::Package(_) | Remove::Entry(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Open(What::Menu(Menu::Uninstall(id.into()))))],
+        }
     };
     [run, v, gone]
 }
+fn recycle_bin(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    matches!(id.strip_prefix("shell:").unwrap_or(&id), "::{645ff040-5081-101b-9f08-00aa002f954e}" | "recyclebinfolder")
+}
+
 /// After something was pinned or unpinned, with the results still on the screen.
 pub fn pins_changed(st: &mut State) {
     let more: Vec<_> = st.results.iter().map(|h| if let Act::Launch(id) = &h.act { Some(with_app(st, id).concat()) } else { None }).collect();
@@ -101,15 +110,13 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         return vec![];
     }
     let mut v = vec![];
-    if let Some(x) = calc::eval(q) {
+    if let Some(x) = calc::eval(q, smooth_platform::util::decimal_comma()) {
         let s = calc::show(x);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    if words.len() > 1 && ["timer", "minutnik"].contains(&words[0].to_lowercase().as_str()) {
-        if let Some(s) = quickadd::duration(&words[1..].join(" ")) {
-            v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
-        }
+    if let Some(s) = quickadd::timer(q) {
+        v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::i18n::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
     }
     if let Some((name, url)) = search::shortcut(q) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
@@ -161,7 +168,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(q, tr("Open in the browser"), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(u), 940));
     }
     let e = st.cfg.search.engine;
-    v.push(hit(q, &format!("{} {}", tr("Search with"), e.name()), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(e.url(q)), 40));
+    v.push(hit(q, &tr("Search with {}").replace("{}", e.name()), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(e.url(q)), 40));
     sort(&mut v);
     v
 }
@@ -182,10 +189,20 @@ pub fn refresh(st: &State, query: &str, previous: &[Hit]) -> Vec<Hit> {
 mod tests {
     use super::*;
     fn state() -> State {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| smooth_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
         st
+    }
+    #[test]
+    fn empty_bin_is_only_for_the_shell_folder() {
+        let st = state();
+        for id in ["::{645FF040-5081-101B-9F08-00AA002F954E}", "shell:RecycleBinFolder", "shell:::{645ff040-5081-101b-9f08-00aa002f954e}"] {
+            assert!(with_app(&st, id)[2].iter().any(|x| matches!(x.2, Act::EmptyRecycleBin)));
+        }
+        for id in ["Recycle Bin", "回收站", "notepad", r"C:\回收站.exe"] {
+            assert!(!with_app(&st, id)[2].iter().any(|x| matches!(x.2, Act::EmptyRecycleBin)));
+        }
     }
     #[test]
     fn the_obvious_answer_comes_first() {
@@ -194,6 +211,9 @@ mod tests {
         assert_eq!(first("notep"), "Notepad");
         assert_eq!(first("2+2*3"), "8");
         assert_eq!(first("timer 10"), "Timer 10m");
+        assert!(matches!(results(&st, "计时10分钟")[0].act, Act::Timer(600)));
+        assert_eq!(first("таймер 10"), "Timer 10m");
+        assert_eq!(first("таймер 1ч 30м"), "Timer 1h 30m");
         assert_eq!(first("yt lofi beats"), "YouTube: lofi beats");
         assert_eq!(first("rust-lang.org"), "rust-lang.org");
         assert_eq!(first("shut"), "Shut down");

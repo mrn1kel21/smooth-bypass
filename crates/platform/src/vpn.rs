@@ -51,30 +51,20 @@ impl VpnManager {
     }
 
     /// Скачивает свежую подписку через встроенный curl.exe (вызывать в фоновом потоке!)
-    pub fn refresh_subscription(&mut self, url: &str) -> Result<usize, String> {
-        let output = Command::new("curl.exe")
-            .args(["-fsSL", "-A", "Happ/2.0", "--max-time", "15", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("curl.exe failed: {e}"))?;
-
-        if !output.status.success() {
-            return Err(format!("HTTP error (curl exit {})", output.status));
-        }
-
-        let body = String::from_utf8(output.stdout)
-            .map_err(|e| format!("Invalid UTF-8: {e}"))?;
-        let servers = parse_subscription(&body).map_err(|e| e.to_string())?;
-
+    pub fn apply_subscription(&mut self, body: &str, servers: Vec<VpnServer>, last_server: &str) -> usize {
         let _ = fs::create_dir_all(&self.work_dir);
-        let _ = fs::write(self.work_dir.join("subscription.json"), &body);
-
+        let _ = fs::write(self.work_dir.join("subscription.json"), body);
+        let keep_name = if !last_server.is_empty() {
+            Some(last_server.to_string())
+        } else {
+            self.active_index.and_then(|i| self.servers.get(i)).map(|s| s.name.clone())
+        };
         let count = servers.len();
         self.servers = servers;
-        if self.active_index.is_none() && count > 0 {
-            self.active_index = Some(0);
-        }
-        Ok(count)
+        self.active_index = keep_name
+            .and_then(|name| self.servers.iter().find(|s| s.name == name).map(|s| s.index))
+            .or_else(|| (count > 0).then_some(0));
+        count
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -183,7 +173,7 @@ impl Drop for VpnManager {
 
 fn notify_proxy_changed() {
     #[link(name = "wininet")]
-    unsafe extern "system" {
+    extern "system" {
         fn InternetSetOptionW(
             h_internet: *mut core::ffi::c_void,
             dw_option: u32,
@@ -238,4 +228,21 @@ pub fn install_xray(work_dir: &Path) -> Result<(), String> {
         return Err("В архиве не найден xray.exe".into());
     }
     Ok(())
+}
+/// Downloads and parses a Happ JSON subscription via built-in curl.exe (call on a worker thread).
+pub fn fetch_subscription(url: &str) -> Result<(String, Vec<VpnServer>), String> {
+    let output = Command::new("curl.exe")
+        .args(["-fsSL", "-A", "Happ/2.0", "--max-time", "15", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("curl.exe failed: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!("HTTP error (curl exit {})", output.status));
+    }
+
+    let body = String::from_utf8(output.stdout)
+        .map_err(|e| format!("Invalid UTF-8: {e}"))?;
+    let servers = parse_subscription(&body).map_err(|e| e.to_string())?;
+    Ok((body, servers))
 }

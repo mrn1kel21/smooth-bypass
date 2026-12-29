@@ -24,6 +24,8 @@ pub struct Away {
 /// happens inside, so neither has to know about the other.
 pub struct Carrier {
     pub visual: ContainerVisual,
+    zoom: CompositionPropertySet,
+    settle: Cell<Option<Instant>>,
     /// From when on nothing of it can be seen.
     gone: Cell<Option<Instant>>,
 }
@@ -33,10 +35,21 @@ impl Carrier {
         let visual = gfx.compositor.CreateContainerVisual()?;
         visual.Children()?.InsertAtTop(&glass.root)?;
         glass.rest(&visual.cast()?)?;
-        Ok(Carrier { visual, gone: Cell::new(None) })
+        // One scalar drives both axes. A compositor interruption between two
+        // independent springs used to leave the width at the entrance scale.
+        let zoom = visual.Properties()?;
+        zoom.InsertScalar(h!("factor"), 1.0)?;
+        let uniform = gfx.compositor.CreateExpressionAnimationWithExpression(h!("Vector3(z.factor, z.factor, 1)"))?;
+        uniform.SetReferenceParameter(h!("z"), &zoom)?;
+        visual.StartAnimation(h!("Scale"), &uniform)?;
+        Ok(Carrier { visual, zoom, settle: Cell::new(None), gone: Cell::new(None) })
+    }
+    pub fn seen(&self, now: Instant) -> bool {
+        self.gone.get().is_none_or(|t| now < t)
     }
     /// Out of sight, at once.
     pub fn stow(&self) -> Result<()> {
+        self.settle.set(None);
         self.gone.set(Some(Instant::now()));
         fade(&self.visual, None, 0.0, Duration::ZERO, Duration::ZERO)
     }
@@ -45,18 +58,39 @@ impl Carrier {
         let hidden = self.gone.take().is_some_and(|t| Instant::now() >= t);
         let start = |v| hidden.then_some(v);
         let after = if hidden { after } else { Duration::ZERO };
+        let tail = on.map_or(Duration::ZERO, |s| Duration::from_secs_f32(s.settle(0.0001)));
+        self.settle.set(Some(Instant::now() + after + tail.max(time) + Duration::from_millis(80)));
         go(&self.visual, h!("Offset.X"), start(from.x), 0.0, on, after)?;
         go(&self.visual, h!("Offset.Y"), start(from.y), 0.0, on, after)?;
-        scale(&self.visual, start(from.scale), 1.0, on, after)?;
+        go(&self.zoom, h!("factor"), start(from.scale), 1.0, on, after)?;
         fade(&self.visual, start(0.0), 1.0, time, after)
     }
     /// Go there and disappear.
     pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration) -> Result<()> {
+        self.settle.set(None);
         self.gone.set(Some(Instant::now() + after + time));
         go(&self.visual, h!("Offset.X"), None, to.x, on, after)?;
         go(&self.visual, h!("Offset.Y"), None, to.y, on, after)?;
-        scale(&self.visual, None, to.scale, on, after)?;
+        go(&self.zoom, h!("factor"), None, to.scale, on, after)?;
         fade(&self.visual, None, 0.0, time, after)
+    }
+
+    // Reassert the resting pose once, including after sleep or a missed
+    // compositor completion. Never revive an island on its way out.
+    pub fn tick(&self, now: Instant) -> Option<Instant> {
+        let end = self.settle.get()?;
+        if now < end {
+            return Some(end);
+        }
+        self.settle.set(None);
+        if self.gone.get().is_none() {
+            let _ = crate::glass::put(&self.zoom, h!("factor"), 1.0);
+            for axis in [h!("Offset.X"), h!("Offset.Y")] {
+                let _ = crate::glass::put(&self.visual, axis, 0.0);
+            }
+            let _ = fade(&self.visual, None, 1.0, Duration::ZERO, Duration::ZERO);
+        }
+        None
     }
 }
 

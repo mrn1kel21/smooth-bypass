@@ -3,7 +3,7 @@ use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Agents, AppsOn, Config, Island};
-use smooth_core::date::Date;
+use smooth_core::date::{minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::ics::Event;
@@ -11,10 +11,10 @@ use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
 use smooth_core::tasks::Task;
+use smooth_core::tg::TgStatus;
 use smooth_core::usage::Plan;
 use smooth_core::vpn::{ServerGroup, VpnStatus};
 use smooth_core::zapret::ZapretStatus;
-use smooth_core::tg::TgStatus;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use std::cell::RefCell;
@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
     Island(Island),
+    Clock,
+    Compact,
     Home,
     Start,
     Code,
@@ -62,6 +64,7 @@ pub enum Quick {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
+    Folder(String),
     App(String),
     StartApp(String),
     /// Asks first: many uninstallers do not.
@@ -69,11 +72,14 @@ pub enum Menu {
     File(String),
     Bar,
     Power,
+    /// The languages to choose from.
+    Keyboard,
+    Language,
+    Bluetooth(u64),
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
     Vpn,
-    VpnGroup(ServerGroup, usize),
     Zapret,
     TgProxy,
 }
@@ -83,6 +89,7 @@ pub enum Page {
     General,
     Look,
     Bar,
+    Scroll,
     Home,
     Search,
     Alerts,
@@ -94,20 +101,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 12] = [
-        Page::General,
-        Page::Look,
-        Page::Bar,
-        Page::Home,
-        Page::Search,
-        Page::Alerts,
-        Page::Keys,
-        Page::Ai,
-        Page::Feeds,
-        Page::Bypass,
-        Page::Privacy,
-        Page::About,
-    ];
+    pub const ALL: [Page; 13] = [Page::General, Page::Look, Page::Bar, Page::Scroll, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Bypass, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,6 +114,7 @@ pub enum Tab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
+    Program,
     Search,
     Todo,
     Agenda,
@@ -142,11 +137,19 @@ pub enum Field {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slide {
+    HideDelay,
+    ShadowX,
+    ShadowY,
+    ShadowOpacity,
+    CompactInset,
+    Compact,
+    Position(Island, BTreeMap<Island, u8>),
     Volume,
     Brightness(isize),
     App(String),
-    Seek,
     Tint,
+    Knob(smooth_core::knob::Knob),
+    Wheel(smooth_core::scroll::Dial),
     IconSize,
 }
 
@@ -162,9 +165,26 @@ pub enum Session {
 /// A change to the settings.
 pub type Change = Rc<dyn Fn(&mut Config)>;
 
+/// Which programs of Claude tell its limits. Claude Code has to be connected; the app is read as well then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Claude {
+    Off,
+    App,
+    Code,
+}
+
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
+    Program(Option<String>),
+    Fold(usize),
+    Folder(String),
+    Extract(String),
+    Ungroup(String),
+    ChooseKeyboard(os::language::Key),
+    ToggleInputMode,
+    SelectIsland(Island),
+    MoveIsland(isize),
     None,
     Open(What),
     Toggle(What),
@@ -172,6 +192,7 @@ pub enum Act {
     App(String),
     Windows(String),
     Launch(String),
+    EmptyRecycleBin,
     Admin(String),
     NewWindow(String),
     Pin(String),
@@ -185,6 +206,7 @@ pub enum Act {
     EndTask(String),
     EndProcess(u32),
     Window(isize),
+    ShowDesktop,
     CloseWindow(isize),
     Media(os::media::Cmd),
     Timer(i64),
@@ -218,7 +240,9 @@ pub enum Act {
     Result(usize),
     Session(Session),
     Wifi(bool),
+    RefreshWifi,
     Bluetooth(bool),
+    BtToggle(u64, bool),
     Connect(String, bool),
     Disconnect,
     Output(String),
@@ -229,6 +253,7 @@ pub enum Act {
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    RefreshTray,
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
@@ -236,8 +261,8 @@ pub enum Act {
     Copy(String),
     Town(Town),
     Set(Change),
-    Autostart(bool),
-    ClaudeSetup,
+    Autostart(crate::install::Startup),
+    Claude(Claude),
     /// Ask for a new version now.
     LookForUpdate,
     Update,
@@ -291,11 +316,20 @@ impl Timer {
     }
 }
 
-/// Something the pill says for a few seconds.
+/// Original process and tray registration, never a position in the mutable tray list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageSource {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub uid: Option<u32>,
+}
+
+/// A pill notification, optionally without a deadline.
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub note: os::notify::Note,
-    pub until: Instant,
+    pub source: Option<MessageSource>,
+    pub until: Option<Instant>,
     /// Where a click leads.
     pub to: To,
 }
@@ -365,7 +399,8 @@ pub enum Pill {
     Code,
     Timer,
     Media,
-    Next(usize),
+    /// When it starts, and its title.
+    Next(i64, String),
     Idle,
 }
 
@@ -376,6 +411,7 @@ pub struct VpnUi {
     pub active: Option<usize>,
     pub has_xray: bool,
     pub installing: bool,
+    pub refreshing: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct ZapretUi {
@@ -391,11 +427,17 @@ pub struct TgUi {
     pub installing: bool,
 }
 
-
 pub struct State {
+    pub folder: Option<String>,
+    pub pin_drag: Option<crate::pins::Drag>,
+    pub input: os::language::Status,
+    pub preview: crate::arrange::Preview,
     pub cfg: Config,
     pub look: os::util::SystemLook,
     pub pal: Palette,
+    pub charges: Vec<smooth_core::charge::Charge>,
+    pub program: Option<String>,
+    pub wheel_taken: bool,
     /// Taken from the wallpaper.
     pub accent: Color,
     /// Local time in seconds.
@@ -427,6 +469,7 @@ pub struct State {
     pub vpn: VpnUi,
     pub zapret: ZapretUi,
     pub tg: TgUi,
+    pub bt_pending: Option<(u64, bool)>,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
@@ -441,6 +484,7 @@ pub struct State {
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
     pub toast: Option<Toast>,
+    pub pending_toasts: VecDeque<Toast>,
     /// The threads of T3 Code, once they are known.
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
@@ -483,7 +527,7 @@ pub struct State {
     /// The main one of the screens with a bar.
     pub main: isize,
     pub claude_ready: bool,
-    pub autostart: bool,
+    pub autostart: crate::install::Startup,
 }
 
 impl State {
@@ -491,6 +535,13 @@ impl State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
         State {
+            folder: None,
+            pin_drag: None,
+            input: Default::default(),
+            preview: Default::default(),
+            charges: vec![],
+            program: None,
+            wheel_taken: false,
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
             look,
@@ -520,6 +571,7 @@ impl State {
             vpn: VpnUi::default(),
             zapret: ZapretUi::default(),
             tg: TgUi::default(),
+            bt_pending: None,
             battery: None,
             screens: vec![],
             mode: None,
@@ -532,6 +584,7 @@ impl State {
             notes: vec![],
             notes_denied: false,
             toast: None,
+            pending_toasts: VecDeque::new(),
             code: None,
             shot: None,
             volume_until: None,
@@ -566,11 +619,32 @@ impl State {
             monitor: 0,
             main: 0,
             claude_ready: false,
-            autostart: false,
+            autostart: crate::install::Startup::Off,
         }
     }
     pub fn today(&self) -> Date {
         Date::of(self.now)
+    }
+    pub fn solid(&self) -> bool {
+        use smooth_core::config::Glass;
+        self.cfg.look.glass == Glass::Solid
+    }
+    /// A disabled or unsupported host brush still allows a blurred wallpaper.
+    pub fn needs_wall(&self, host_blur: bool) -> bool {
+        use smooth_core::config::Glass;
+        match self.cfg.look.glass {
+            Glass::Wallpaper | Glass::Liquid => true,
+            Glass::Live => !self.look.transparency || !host_blur,
+            Glass::Solid => false,
+        }
+    }
+    pub fn date(&self, day: Date, style: smooth_core::config::DateStyle) -> String {
+        use smooth_core::config::DateStyle;
+        match style {
+            DateStyle::Weekday => smooth_core::i18n::short_date(day),
+            DateStyle::DayMonth => day.day_first(),
+            DateStyle::MonthDay => day.month_first(),
+        }
     }
     pub fn h24(&self) -> bool {
         use smooth_core::config::Clock;
@@ -644,13 +718,37 @@ impl State {
             own
         }
     }
+    pub fn push_toast(&mut self, note: os::notify::Note, source: Option<MessageSource>) -> &mut Toast {
+        let seconds = self.cfg.alerts.seconds;
+        let until = (seconds != 0).then(|| Instant::now() + Duration::from_secs(seconds.into()));
+        let next = Toast { note, source, until, to: To::Sender };
+        if until.is_none() && self.toast.is_some() {
+            // Bound the backlog during notification storms, never evict the visible item.
+            if self.pending_toasts.len() >= 64 {
+                self.pending_toasts.pop_front();
+            }
+            self.pending_toasts.push_back(next);
+            self.pending_toasts.back_mut().unwrap()
+        } else {
+            self.toast.insert(next)
+        }
+    }
+    pub fn finish_toast(&mut self, id: u32) {
+        // Local messages share id zero. Only the front one was acted on.
+        if id != 0 {
+            self.pending_toasts.retain(|t| t.note.id != id);
+        }
+        if self.toast.as_ref().is_some_and(|t| t.note.id == id) {
+            self.toast = self.pending_toasts.pop_front();
+        }
+    }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
-        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
+        let toast = self.toast.as_ref().filter(|t| t.until.is_none_or(|d| d > now));
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
-        } else if shot.is_some() && shot > toast {
+        } else if shot.is_some() && shot > toast.and_then(|t| t.until) {
             // Of these two whichever came last.
             Pill::Shot
         } else if toast.is_some() {
@@ -661,8 +759,8 @@ impl State {
             Pill::Timer
         } else if self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
-        } else if let Some(i) = self.next_event() {
-            Pill::Next(i)
+        } else if let Some((start, title)) = self.next_event() {
+            Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
         } else if self.track.is_some() {
@@ -689,9 +787,12 @@ impl State {
     pub fn alert(&self, t: &Task) -> bool {
         t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
     }
-    /// An event starting within the hour.
-    fn next_event(&self) -> Option<usize> {
-        self.events.iter().position(|e| !e.all_day && e.start >= self.now - 300 && e.start <= self.now + 3600)
+    /// The first event starting within the hour, own ones included.
+    fn next_event(&self) -> Option<(i64, &str)> {
+        let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
+        // Without a time they are kept at midnight.
+        let own = self.own.iter().filter(|e| minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
+        events.chain(own).filter(|e| (self.now - 300..=self.now + 3600).contains(&e.0)).min_by_key(|e| e.0)
     }
     /// Events of one day, own ones included, in order: start, end, title, place, index of an own event.
     pub fn agenda(&self, day: Date) -> Vec<(i64, i64, String, String, Option<usize>)> {
@@ -715,8 +816,41 @@ impl State {
 mod tests {
     use super::*;
     #[test]
+    fn persistent_toasts_wait_for_action() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: false, transparency: false, animations: false, h24: true, language: "en", accent: None });
+        st.cfg.alerts.seconds = 0;
+        let note = |id, title: &str| os::notify::Note { id, app: String::new(), aumid: String::new(), title: title.into(), body: String::new(), at: 0, face: None, link: None };
+        assert!(st.push_toast(note(0, "first"), None).until.is_none());
+        st.push_toast(note(12, "native"), None);
+        st.push_toast(note(0, "second"), None).to = To::Update;
+        st.finish_toast(12);
+        assert!(matches!(st.pill(), Pill::Toast));
+        assert_eq!(st.toast.as_ref().unwrap().note.title, "first");
+        st.finish_toast(0);
+        assert_eq!(st.toast.as_ref().unwrap().to, To::Update);
+        st.finish_toast(0);
+        assert!(st.toast.is_none());
+        st.cfg.alerts.seconds = 6;
+        assert!(st.push_toast(note(1, "timed"), None).until.is_some());
+    }
+    #[test]
+    fn glass_falls_back_per_screen_without_disabling_hover() {
+        use smooth_core::config::Glass;
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: false, transparency: false, animations: false, h24: true, language: "en", accent: None });
+        st.cfg.look.glass = Glass::Live;
+        assert!(!st.solid() && st.needs_wall(true) && st.cfg.bar.magnify);
+        st.look.transparency = true;
+        assert!(!st.needs_wall(true) && st.needs_wall(false));
+        for mode in [Glass::Wallpaper, Glass::Liquid] {
+            st.cfg.look.glass = mode;
+            assert!(!st.solid() && st.needs_wall(true));
+        }
+        st.cfg.look.glass = Glass::Solid;
+        assert!(st.solid() && !st.needs_wall(false));
+    }
+    #[test]
     fn a_second_screen_shows_what_is_on_it() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None });
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         st.main = 1;
         for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
             st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
@@ -739,7 +873,7 @@ mod tests {
     }
     #[test]
     fn a_holiday_lasts_all_day() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None });
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let d = Date::new(2026, 12, 24);
         st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
         for day in [d, d.add(1)] {
@@ -747,5 +881,20 @@ mod tests {
             assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
         }
         assert!(st.agenda(d.add(2)).is_empty());
+    }
+    #[test]
+    fn the_pill_shows_events_of_your_own() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let d = Date::new(2026, 12, 24);
+        let own = |title: &str, start| OwnEvent { title: title.into(), start };
+        st.now = d.at(14 * 60 + 30);
+        st.own = vec![own("Later", d.at(16 * 60)), own("Dentist", d.at(15 * 60))];
+        assert_eq!(st.pill(), Pill::Next(d.at(15 * 60), "Dentist".into()));
+        st.events = vec![Event { title: "Call".into(), place: String::new(), start: d.at(14 * 60 + 45), end: d.at(15 * 60), all_day: false }];
+        assert_eq!(st.pill(), Pill::Next(d.at(14 * 60 + 45), "Call".into()));
+        // One without a time is kept at midnight, and does not start then.
+        st.now = d.at(23 * 60 + 30);
+        st.own = vec![own("Birthday", d.add(1).at(0))];
+        assert_eq!(st.next_event(), None);
     }
 }

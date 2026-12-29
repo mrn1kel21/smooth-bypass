@@ -55,7 +55,7 @@ fn main() {
             "audio" => {
                 let tx = audio::start(show("sound"));
                 let _ = tx.send(audio::Cmd::Watch(true));
-                audio::listen(show("levels"));
+                audio::listen(std::env::var("PLAYER").unwrap_or_else(|_| "cloudmusic.exe".into()), show("levels"));
                 wait(700);
                 audio::stop_listening();
             }
@@ -66,6 +66,7 @@ fn main() {
             "net" => {
                 let tx = net::start(show("net"));
                 let _ = tx.send(net::Cmd::Scan);
+                let _ = tx.send(net::Cmd::Devices);
                 wait(4000);
             }
             "power" => {
@@ -77,11 +78,11 @@ fn main() {
             }
             "stats" => {
                 let mut s = stats::Sampler::default();
-                s.sample();
+                s.sample(true, true);
                 s.top(5, false);
                 wait(500);
                 let t = Instant::now();
-                println!("{:?} in {:?}", s.sample(), t.elapsed());
+                println!("{:?} in {:?}", s.sample(true, true), t.elapsed());
                 let t = Instant::now();
                 println!("{:#?} in {:?}", s.top(4, false), t.elapsed());
             }
@@ -98,6 +99,7 @@ fn main() {
             "notes" => {
                 let _tx = notify::start(std::sync::Arc::new(|e| match e {
                     notify::Event::Denied => println!("denied"),
+                    notify::Event::ActivationFailed => println!("notification activation failed"),
                     notify::Event::All(v, new) => println!("{} notes from {:?}, new {new:?}", v.len(), v.iter().map(|n| &n.app).collect::<Vec<_>>()),
                 }));
                 wait(2500);

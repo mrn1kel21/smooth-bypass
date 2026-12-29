@@ -27,28 +27,23 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [pl] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
-/// picture is used as it is, so that several views can be put back into one scene.
+/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
+/// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
         let has = |f: &str| args.iter().any(|a| a == f);
         let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
-        smooth_core::i18n::set_lang(if has("ru") {
-            smooth_core::i18n::Lang::Ru
-        } else if has("pl") {
-            smooth_core::i18n::Lang::Pl
-        } else {
-            smooth_core::i18n::Lang::En
-        });
+        smooth_core::i18n::set_language(args.iter().find(|a| smooth_core::i18n::find(a).is_some()).map_or("en", |a| a.as_str()));
         let gfx = Gfx::new()?;
+        gfx.shared.set_locale(smooth_core::i18n::tag());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
-            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "pl" && !a.contains('=')).collect();
+            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && smooth_core::i18n::find(a).is_none() && !a.contains('=')).collect();
             // Sharp enough to be seen from up close.
             crate::icons::SIZE.store(256, std::sync::atomic::Ordering::Relaxed);
             let picture = |f: &str| val(f).and_then(|p| os::image::load(p, 512).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -72,13 +67,17 @@ pub fn run(args: &[String]) -> Result<()> {
         let out = args.get(1).cloned().unwrap_or("out.png".into());
         // The first pass finds out which pictures are needed.
         for _ in 0..2 {
+            gfx.shared.cut();
             let (w, h, px) = paint(&gfx, &st, &list, scale)?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
-                let i = crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra));
+                let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
                 st.icons.borrow_mut().insert(k, i);
             }
             os::image::save_png(std::path::Path::new(&out), &Pixels { w, h, bgra: px })?;
+        }
+        for s in gfx.shared.cut() {
+            eprintln!("does not fit: {s}");
         }
         Ok(())
     }
@@ -89,7 +88,36 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "desktop-music" => {
+            let t = st.track.as_mut()?;
+            t.app = std::env::var("SMOOTH_RENDER_PLAYER").unwrap_or_else(|_| "cloudmusic.exe".into());
+            t.desktop = Some("网易云音乐");
+            use smooth_platform::media::{DesktopTarget, Mode};
+            t.desktop_target = Some(DesktopTarget { window: 1, pid: 1 });
+            t.details.mode = Some(Mode::List);
+            t.details.fraction = Some(0.43);
+            st.sound.sessions[0].exe = t.app.clone();
+            t.artist = "The Quiet Hours".into();
+            t.cover = None;
+            st.cover = None;
+            t.duration = 212.266;
+            t.can_seek = false;
+            t.can_next = false;
+            t.can_prev = false;
+            What::Home
+        }
         "home" => What::Home,
+        "settings-liquid" => {
+            st.cfg.look.glass = smooth_core::config::Glass::Liquid;
+            What::Settings(Page::Look)
+        }
+        "settings-compat" => {
+            st.cfg.look.glass = smooth_core::config::Glass::Live;
+            st.cfg.look.tint = 0.95;
+            st.look.transparency = false;
+            st.look.animations = false;
+            What::Settings(Page::Look)
+        }
         "month" => {
             st.month = true;
             st.tab = Tab::Todo;
@@ -98,6 +126,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "notes" => {
             st.tab = Tab::Notes;
             What::Home
+        }
+        "compact" => What::Compact,
+        "start-folder" | "start-folded" => {
+            let pins = crate::views::start::pinned(st);
+            st.cfg.bar.start_folders = vec![pins[..3].to_vec()];
+            st.cfg.bar.start_pins = Some(pins.clone());
+            if name == "start-folder" {
+                st.folder = Some(pins[0].clone());
+            } else {
+                st.cfg.bar.collapsed[1] = true;
+            }
+            What::Start
         }
         "start" => What::Start,
         "search" => {
@@ -167,7 +207,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 (r"C:\Windows\System32\SnippingTool.exe", "Snipping Tool"),
                 (r"C:\Windows\System32\mstsc.exe", "Remote Desktop"),
             ] {
-                let Some(p) = crate::icons::load(id) else { continue };
+                let Some(p) = crate::icons::load(id, None) else { continue };
                 let i = st.tray.len();
                 st.icons.borrow_mut().insert(format!("tray:{i}"), Some(Bitmap::new(p.w, p.h, p.bgra.clone())));
                 let mut icon = os::tray::Icon::default();
@@ -190,7 +230,11 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 _ => What::Quick(Quick::Tray),
             }
         }
-        "wifi" => What::Quick(Quick::Wifi),
+        "wifi" | "wifi-refreshing" => {
+            st.net.scanning = name == "wifi-refreshing";
+            What::Quick(Quick::Wifi)
+        }
+        "clock" => What::Clock,
         "bluetooth" => What::Quick(Quick::Bluetooth),
         "mixer" | "mixer-empty" => {
             st.mixer = true;
@@ -203,7 +247,9 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "menu" => What::Menu(Menu::App("Notes".into())),
+        "menu-keyboard" => What::Menu(Menu::Keyboard),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
+        "menu-language" => What::Menu(Menu::Language),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "tip" => What::Tip("Visual Studio Code".into()),
         "welcome0" => What::Welcome(0),
@@ -218,7 +264,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 }
                 let soon = Instant::now() + Duration::from_secs(60);
                 match mode {
-                    "toast" => st.toast = st.notes.first().map(|n| Toast { note: n.clone(), until: soon, to: To::Sender }),
+                    "toast" => st.toast = st.notes.first().map(|n| Toast { source: None, note: n.clone(), until: Some(soon), to: To::Sender }),
                     "agent" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Question)]),
                     "agents" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Working), agent("Release notes", Phase::Working)]),
                     "code" => {}
@@ -310,7 +356,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             }
             _ => {}
         }
-        let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let mut ctx = Ctx { flat: false, apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
         let whole = list.is_empty();
         let parts: Vec<(What, Rect)> = if whole {
             layout::islands(&st, sh, &mut ctx, None).into_iter().map(|(i, r)| (What::Island(i), r)).collect()
@@ -331,19 +377,19 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
                 let (w, h) = ((r.w * scale).ceil() as u32, (r.h * scale).ceil() as u32);
                 let bgra = gfx.offscreen(w, h, scale, |p| {
                     p.inner(rect(0.0, 0.0, r.w, r.h), |p| {
-                        let mut ui = Ui::new(p, &st, ctx);
+                        let mut ui = Ui::new(p, &st, &st.pal, ctx);
                         views::draw(&mut ui, &what);
                         out = ui.out;
                     });
                     if let Some((a, h)) = out.body {
                         p.clip(a);
-                        p.inner(rect(a.x, a.y, a.w, h), |p| views::body(&mut Ui::new(p, &st, ctx), &what));
+                        p.inner(rect(a.x, a.y, a.w, h), |p| views::body(&mut Ui::new(p, &st, &st.pal, ctx), &what));
                         p.unclip();
                     }
                 })?;
                 os::image::save_png(&dir.join(file("")), &Pixels { w, h, bgra })?;
                 for k in st.wanted.borrow_mut().drain() {
-                    icons.entry(k.clone()).or_insert_with(|| crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra)));
+                    icons.entry(k.clone()).or_insert_with(|| crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 }
             }
             let mut sprites = vec![];
@@ -376,14 +422,14 @@ fn new_version(newer: bool) -> Update {
     let item = |t: &str| Note::Item(t.into());
     let notes = vec![
         Note::Head("New".into()),
-        item("Smooth updates itself: the pill tells when there is a new version, one click brings it."),
+        item("Smooth U updates itself: the pill tells when there is a new version, one click brings it."),
         item("Windows can be moved to another screen by dragging their preview."),
         Note::Head("Better".into()),
         item("Alt+Tab lays windows out wider than tall."),
         item("Notifications show the picture of whoever wrote."),
     ];
     let version = if newer { Version(own.0, own.1 + 1, 0) } else { own };
-    let release = Release { version, notes, url: String::new(), api: String::new(), size: 1, sum: String::new(), page: String::new() };
+    let release = Release { mirrored: false, version, notes, url: String::new(), api: String::new(), size: 1, sum: String::new(), page: String::new() };
     Update { release: Some(release), stage: Stage::Rest, looked: Some(Date::new(2026, 5, 14).at(16 * 60)) }
 }
 
@@ -404,7 +450,7 @@ fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
 pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     let mut out = Out::default();
     p.inner(r, |p| {
-        let mut ui = Ui::new(p, st, ctx);
+        let mut ui = Ui::new(p, st, &st.pal, ctx);
         views::draw(&mut ui, w);
         out = ui.out;
         if let Some((r, q)) = out.ring {
@@ -431,7 +477,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
         if let Some((r, h)) = out.body {
             p.clip(r);
             p.inner(rect(r.x, r.y, r.w, h), |p| {
-                let mut ui = Ui::new(p, st, ctx);
+                let mut ui = Ui::new(p, st, &st.pal, ctx);
                 views::body(&mut ui, w);
                 let o = ui.out;
                 if let Some((r, q)) = o.ring {
@@ -448,7 +494,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
 }
 fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
-    let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let mut ctx = Ctx { flat: false, apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     let (w, h) = match list.first() {
         None => (1920.0, 130.0),
         Some(x) => {
@@ -482,18 +528,124 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
     Ok((pw, ph, px))
 }
 
+#[test]
+fn charge_and_motion_controls_render_in_all_materials() -> Result<()> {
+    use smooth_core::config::Glass;
+    use smooth_core::knob::Knob;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue =
+        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    let gfx = Gfx::new()?;
+    let mut st = demo(true, None, None);
+    let ctx = Ctx { flat: false, apps: 10, monitor: 1, w: 1920., h: 1080. };
+    for material in Glass::ALL {
+        st.cfg.look.glass = *material;
+        gfx.offscreen(640, 1800, 1., |p| {
+            let mut ui = Ui::new(p, &st, &st.pal, ctx);
+            views::body(&mut ui, &What::Settings(Page::Look));
+            assert!(ui.out.spots.iter().any(|s| s.label == tr("Fluid")));
+            for k in Knob::ALL {
+                assert_eq!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::Knob(v)) if v==k)), *material == Glass::Liquid);
+            }
+        })?;
+    }
+    st.charges.clear();
+    for scale in [1., 1.25, 1.5, 2.] {
+        let size = (40. * scale) as u32;
+        let px = gfx.offscreen(size, size, scale, |p| {
+            let out = view(p, &st, ctx, &What::Island(Island::Charge), rect(0., 0., 40., 40.));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::Toggle(What::Widget(Island::Charge))) && s.r.contains(20., 20.) && s.tip.is_some()));
+        })?;
+        assert!(px.as_chunks::<4>().0.iter().filter(|p| p[3] > 30).count() > 15);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "reads the local static wallpaper, without saving the image"]
+fn local_wallpaper_upload() -> Result<()> {
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue =
+        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    let gfx = Gfx::new()?;
+    let picture = os::wallpaper::current(0, 0);
+    let mut p = os::wallpaper::pixels(&picture, 853, 480);
+    p.blur(1);
+    Palette::liquid(true, rgb(0x0091ff), 0.41).haze.settle(&mut p.bgra);
+    let b = Bitmap::new(p.w, p.h, p.bgra);
+    let result = gfx.offscreen(b.w, b.h, 1., |p| assert!(p.wallpaper(&b)))?;
+    let range = result.as_chunks::<4>().0.iter().map(|p| p[0].max(p[1]).max(p[2])).fold((255u8, 0u8), |(min, max), v| (min.min(v), max.max(v)));
+    println!("uploaded {}x{} channel range {:?}", b.w, b.h, range);
+    assert!(range.1 > range.0);
+    Ok(())
+}
+
+#[test]
+fn player_and_sponsor_controls() -> Result<()> {
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue =
+        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    let gfx = Gfx::new()?;
+    let mut st = demo(false, None, None);
+    pick(&mut st, "desktop-music").unwrap();
+    let ctx = Ctx { flat: false, apps: 10, monitor: 1, w: 1920., h: 1080. };
+    gfx.offscreen(640, 900, 1., |p| {
+        let home = view(p, &st, ctx, &What::Home, rect(0., 0., 456., 900.));
+        let sliders: Vec<_> = home.spots.iter().filter(|s| matches!(s.act, Act::Slide(_))).collect();
+        assert_eq!(sliders.len(), 1);
+        assert!(matches!(sliders[0].act, Act::Slide(Slide::App(_))));
+        let controls = home.spots.iter().filter(|s| matches!(s.act, Act::Media(_)));
+        assert!(controls.clone().count() >= 4);
+        for s in controls {
+            assert!(s.r.bottom() <= sliders[0].r.y || s.r.right() <= sliders[0].r.x || s.r.x >= sliders[0].r.right());
+        }
+        let mut ui = Ui::new(p, &st, &st.pal, ctx);
+        views::body(&mut ui, &What::Settings(Page::About));
+        let buttons = ui
+            .out
+            .spots
+            .iter()
+            .filter_map(|s| match &s.act {
+                Act::Url(url) => Some((url.as_str(), s.r)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for url in ["https://ifdian.net/a/Walifun", "https://ko-fi.com/walifun", "https://smoothu.walifun.com"] {
+            let (_, r) = buttons.iter().find(|(u, _)| *u == url).unwrap();
+            assert!(r.x >= 0. && r.right() <= 640.);
+            for (other, b) in &buttons {
+                assert!(*other == url || b.right() <= r.x || r.right() <= b.x);
+            }
+        }
+    })?;
+    Ok(())
+}
+
 /// A made-up day, so that every view has something to show.
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
-    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk];
+    cfg.general.language = smooth_core::i18n::language_code().into();
+    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::ShowDesktop];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
-    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None });
+    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, language: "en", accent: None });
     let day = Date::new(2026, 5, 14);
     (st.now, st.day) = (day.at(16 * 60 + 29), day);
     st.user = "Ada Nowak".into();
+    if smooth_core::i18n::chinese() {
+        use os::language::Keyboard;
+        let mut choices = vec![];
+        for (id, badge, label) in [(0x0804, "拼", "简体中文(中国大陆)  ·  微软拼音"), (0x0409, "ENG", "英语(美国)  ·  US"), (0x0411, "日", "日语(日本)  ·  微软输入法")] {
+            let mut k = Keyboard { badge: badge.into(), label: label.into(), ..Default::default() };
+            k.key.language = id;
+            choices.push(k);
+        }
+        st.input = os::language::Status { active: choices[0].clone(), mode: Some("中"), choices };
+    } else {
+        st.input.active.badge = "ENG".into();
+    }
     let picture = match wall {
         Some(f) => os::image::load(f, if accent.is_some() { 4096 } else { 480 }).ok(),
         None => None,
@@ -567,6 +719,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.cover = Some((cover.clone(), Bitmap::new(96, 96, cover.bgra.clone()), tint));
     st.track = Some(os::media::Track {
         app: "MSEdge".into(),
+        desktop: None,
+        desktop_target: None,
+        details: Default::default(),
+        rate: 1.,
+        timeline_valid: true,
         title: "Northern Lights".into(),
         artist: "The Quiet Hours".into(),
         cover: Some(cover),
@@ -589,13 +746,14 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
-    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
+    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery, addr: if connected { 1 } else { 2 } };
     st.net = os::net::Net {
         online: true,
         name: "Lighthouse".into(),
         wireless: true,
         bars: 3,
         wifi: Some(true),
+        scanning: false,
         bluetooth: Some(true),
         networks: vec![wifi("Lighthouse", 90, true, true, true), wifi("Harbour Guest", 70, false, false, false), wifi("Library", 40, true, false, false)],
         blocked: false,
@@ -661,7 +819,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         plan("claude", "Claude", "Claude", vec![win("", 58.0, 7200, 18000), win("", 34.0, 4 * 86400, 7 * 86400)], 0),
         plan("codex", "Codex", "Codex", vec![win("", 81.0, 9000, 18000), win("", 61.0, 2 * 86400, 7 * 86400)], 4000),
     ];
-    st.found = crate::jobs::Found { t3: Some(2), own: vec![] };
+    st.found = crate::jobs::Found { t3: Some(2), claude: true, ..Default::default() };
     st.github = (0..200).map(|i| (day.add(i - 199), [0, 2, 1, 3, 4, 0, 1][(i * i) as usize % 7], (i * i) as u32 % 7 * 2)).map(|(d, l, n)| (d, l, if l == 0 { 0 } else { n.max(1) })).collect();
     for d in 0..7 {
         for (i, a) in ids.iter().enumerate().take(5) {

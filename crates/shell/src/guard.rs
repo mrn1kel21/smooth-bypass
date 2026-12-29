@@ -41,6 +41,7 @@ pub fn watch(pid: u32) {
         let _ = CloseHandle(p);
         (code, util::now() - started)
     };
+    smooth_platform::wins::recover_banner(pid);
     // The next copy may be there already. It looks after the taskbar itself.
     if !running() {
         taskbar::restore();

@@ -61,6 +61,41 @@ pub fn face(xml: &str) -> Option<Face> {
     None
 }
 
+/// Chrome's root click is an opaque id, NOT a URL. The origin alone cannot
+/// reproduce a service worker's notificationclick event. Never use action
+/// button arguments or pass a launch string to the shell.
+pub fn chrome_click(xml: &str, sender: &str) -> Option<String> {
+    if !sender.split('.').next()?.eq_ignore_ascii_case("Chrome") || !sender.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return None;
+    }
+    let rest = &xml[xml.find("<toast")? + 6..];
+    let tag = &rest[..end_of_tag(rest)?];
+    if !tag.starts_with(char::is_whitespace) || attr(tag, "activationType").is_some_and(|a| !a.eq_ignore_ascii_case("foreground")) {
+        return None;
+    }
+    let args = attr(tag, "launch")?;
+    if args.len() > 16384 || args.chars().any(char::is_control) {
+        return None;
+    }
+    // NotificationLaunchId: normal click, type, profile, optional app id,
+    // incognito flag, origin and the complete id (which can contain pipes).
+    let mut parts = args.split('|');
+    if parts.next()? != "0" || parts.next()?.parse::<u8>().is_err() {
+        return None;
+    }
+    let profile = parts.next()?;
+    if profile.is_empty() || profile.contains(['/', '\\', ':']) || matches!(profile, "." | "..") {
+        return None;
+    }
+    let field = parts.next()?;
+    let flag = if matches!(field, "0" | "1") { field } else { parts.next()? };
+    let origin = parts.next()?;
+    if !matches!(flag, "0" | "1") || !(origin.starts_with("https://") || origin.starts_with("http://")) || !parts.any(|p| !p.is_empty()) {
+        return None;
+    }
+    Some(args)
+}
+
 /// Where a click on it leads, if that is an address anybody can open. Everything else in `launch` is
 /// for the program that sent it.
 pub fn link(xml: &str) -> Option<String> {
@@ -146,6 +181,18 @@ fn decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chrome_keeps_profile_and_notification_not_just_origin() {
+        let xml = r#"<toast launch="0|1|Profile 2||0|https://x.com/|p#123|a&amp;b"><actions><action arguments="ignore"/></actions></toast>"#;
+        assert_eq!(chrome_click(xml, "Chrome.abc").as_deref(), Some("0|1|Profile 2||0|https://x.com/|p#123|a&b"));
+        assert!(link(xml).is_none());
+        assert!(chrome_click(xml, "ChromeFake").is_none());
+        assert!(chrome_click(&xml.replace("0|1|", "3|1|"), "Chrome").is_none());
+        assert!(chrome_click(&xml.replace("https://", "file://"), "Chrome").is_none());
+        assert!(chrome_click(&xml.replace("launch=", "activationType='protocol' launch="), "Chrome").is_none());
+        assert!(chrome_click("<toast launch='0|1|Default|0|https://x.com/|42'/>", "Chrome").is_some());
+        assert!(chrome_click("<toast launch='0|1|Default||0|https://x.com/|'/>", "Chrome").is_none());
+    }
     #[test]
     fn reads_the_words() {
         let xml = &r#"<toast launch="a>b"><visual><binding template="ToastGeneric"><text hint-maxLines="1"> Ola &amp; Jan </text><text/><text></text>

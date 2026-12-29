@@ -118,6 +118,59 @@ impl Frame {
     }
 }
 
+const THIN: f32 = 0.74;
+
+pub struct Blob {
+    pub visual: ShapeVisual,
+    props: CompositionPropertySet,
+    shape: CompositionSpriteShape,
+    at: Cell<Rect>,
+}
+impl Blob {
+    pub fn new(gfx: &Gfx, area: (f32, f32), r: Rect, radius: f32, col: Color) -> Result<Blob> {
+        let c = &gfx.compositor;
+        let visual = c.CreateShapeVisual()?;
+        visual.SetSize(v2(area.0, area.1))?;
+        let props = c.CreatePropertySet()?;
+        for (n, v) in [(h!("a"), r.x), (h!("b"), r.right()), (h!("w"), r.w), (h!("h"), r.h), (h!("y"), r.cy()), (h!("r"), radius)] {
+            props.InsertScalar(n, v)?;
+        }
+        let geo = c.CreateRoundedRectangleGeometry()?;
+        let long = "Max(p.b - p.a, 1)";
+        let high = format!("(p.h * Clamp(p.w / {long}, {THIN}, 1.08))");
+        for (n, e) in [
+            (h!("Offset"), format!("Vector2(p.a, p.y - {high} / 2)")),
+            (h!("Size"), format!("Vector2({long}, {high})")),
+            (h!("CornerRadius"), format!("Vector2(Min(p.r * p.h / {high}, {high} / 2), Min(p.r * p.h / {high}, {high} / 2))")),
+        ] {
+            let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
+            e.SetReferenceParameter(h!("p"), &props)?;
+            geo.StartAnimation(n, &e)?;
+        }
+        let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+        visual.Shapes()?.Append(&shape)?;
+        let b = Blob { visual, props, shape, at: Cell::new(r) };
+        b.color(gfx, col)?;
+        Ok(b)
+    }
+    pub fn color(&self, gfx: &Gfx, col: Color) -> Result<()> {
+        self.shape.SetFillBrush(&gfx.compositor.CreateColorBrushWithColor(ui_color(col))?)
+    }
+    pub fn go(&self, r: Rect, on: Option<(Spring, Spring)>) -> Result<()> {
+        let was = self.at.replace(r);
+        if was == r {
+            return Ok(());
+        }
+        let right = r.x > was.x;
+        let pace = |first: bool| on.map(|(lead, trail)| if first { lead } else { trail });
+        for (n, v) in [(h!("w"), r.w), (h!("h"), r.h), (h!("y"), r.cy())] {
+            go(&self.props, n, None, v, pace(true), Duration::ZERO)?;
+        }
+        go(&self.props, h!("a"), None, r.x, pace(!right), Duration::ZERO)?;
+        go(&self.props, h!("b"), None, r.right(), pace(right), Duration::ZERO)
+    }
+}
+
 /// Bars that dance to the music.
 pub struct Wave {
     pub visual: ShapeVisual,
@@ -217,9 +270,67 @@ impl Marquee {
     }
 }
 
+const HALO: f32 = 5.0;
+const HALO_STEPS: u8 = 10;
+const HALO_LIGHT: f32 = 0.026;
+const WAVE_LONG: f32 = 72.0;
+const WAVE_TIME: Duration = Duration::from_millis(2400);
+const WAVE_STOPS: usize = 16;
+const WAVE_WHITE: f32 = 0.5;
+const WAVE_LIGHT: f32 = 0.6;
+
+fn sine(at: f32) -> f32 {
+    0.5 - 0.5 * (at * std::f32::consts::TAU).cos()
+}
+
+pub struct Glow {
+    pub visual: SpriteVisual,
+    _light: Layer,
+    _mask: Layer,
+}
+impl Glow {
+    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, col: Color) -> Result<Glow> {
+        let c = &gfx.compositor;
+        let r = r.inset(-HALO * scale, -HALO * scale);
+        let (w, h) = (r.w / scale, r.h / scale);
+        let waves = (w / WAVE_LONG).ceil() + 1.0;
+        let long = waves * WAVE_LONG;
+        let bright = col.mix(Color::WHITE, WAVE_WHITE);
+        let light = gfx.layer()?;
+        light.paint(long, h, scale, |p| {
+            let all = waves as usize * WAVE_STOPS;
+            let stops: Vec<_> = (0..=all).map(|i| (i as f32 / all as f32, bright.alpha(WAVE_LIGHT * sine(i as f32 / WAVE_STOPS as f32)))).collect();
+            p.fill_gradient(p.area(), 0.0, &stops, true)
+        })?;
+        let mask = gfx.layer()?;
+        mask.paint(w, h, scale, |p| {
+            for i in 0..HALO_STEPS {
+                let a = p.area().inset(HALO * f32::from(i) / f32::from(HALO_STEPS), HALO * f32::from(i) / f32::from(HALO_STEPS));
+                p.fill(a, a.h / 2.0, Color::WHITE.alpha(HALO_LIGHT));
+            }
+            let a = p.area().inset(HALO, HALO);
+            p.fill(a, a.h / 2.0, Color::WHITE)
+        })?;
+        let b = c.CreateMaskBrush()?;
+        b.SetSource(light.brush())?;
+        b.SetMask(mask.brush())?;
+        let visual = c.CreateSpriteVisual()?;
+        visual.SetSize(v2(r.w, r.h))?;
+        visual.SetOffset(v3(r.x, r.y))?;
+        visual.SetBrush(&b)?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(0.0, -WAVE_LONG * scale)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &c.CreateLinearEasingFunction()?)?;
+        a.SetDuration(span(WAVE_TIME))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        light.brush().StartAnimation(h!("Offset.X"), &a)?;
+        Ok(Glow { visual, _light: light, _mask: mask })
+    }
+}
+
 /// Let a strip of scrolled content fade out at the edges of its view instead of being cut off.
-/// `scroller` moves the strips, `y` is the strip's place on it, `view` and `total` are heights.
-pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
+/// `scroller` moves the strips and is as high as all of them together, `view` is the height that shows.
+pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, view: f32, soft: f32) -> Result<()> {
     let c = &gfx.compositor;
     let g = c.CreateLinearGradientBrush()?;
     g.SetMappingMode(CompositionMappingMode::Absolute)?;
@@ -228,11 +339,12 @@ pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32
     let expr = |e: String| -> Result<ExpressionAnimation> {
         let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
         e.SetReferenceParameter(h!("s"), scroller)?;
+        e.SetReferenceParameter(h!("p"), &strip.visual)?;
         Ok(e)
     };
     // Nothing fades at an end that has been reached.
     let top = format!("Clamp(-s.Offset.Y, 0, {soft}) / {view}");
-    let bottom = format!("1 - Clamp({total} - {view} + s.Offset.Y, 0, {soft}) / {view}");
+    let bottom = format!("1 - Clamp(s.Size.Y - {view} + s.Offset.Y, 0, {soft}) / {view}");
     for (a, at) in [(0.0, None), (1.0, Some(top)), (1.0, Some(bottom)), (0.0, None)] {
         let last = g.ColorStops()?.Size()? == 3;
         let s = c.CreateColorGradientStopWithOffsetAndColor(last as u8 as f32, ui_color(Color::WHITE.alpha(a)))?;
@@ -241,7 +353,7 @@ pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32
         }
         g.ColorStops()?.Append(&s)?;
     }
-    g.StartAnimation(h!("Offset"), &expr(format!("Vector2(0, -s.Offset.Y - {y})"))?)?;
+    g.StartAnimation(h!("Offset"), &expr("Vector2(0, -s.Offset.Y - p.Offset.Y)".into())?)?;
     let b = c.CreateMaskBrush()?;
     b.SetSource(strip.brush())?;
     b.SetMask(&g)?;

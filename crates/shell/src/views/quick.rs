@@ -1,4 +1,8 @@
-//! Quick settings: what the status island grows into.
+use super::{
+    bar::level_glyph,
+    charge::{level, wireless},
+};
+// Quick settings: what the status island grows into.
 use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
@@ -41,9 +45,9 @@ fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
 
 #[test]
 fn brightness_never_controls_a_different_screen() {
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None };
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
     let mut st = State::new(Default::default(), look);
-    let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let ctx = Ctx { flat: false, apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     st.screens.push(smooth_platform::power::Screen { monitor: 2, level: 0.5 });
     assert!(brightness(&st, ctx).is_none());
     st.screens.push(smooth_platform::power::Screen { monitor: 1, level: 0.3 });
@@ -115,9 +119,10 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
     ui.p.icon(glyph, i, 16.0, if on { c.on_accent } else { c.text });
     a.cut_left(10.0);
     if let Some(m) = more {
-        let b = a.cut_right(22.0);
+        let b = rect(r.right() - 39.0, r.y, 39.0, r.h);
+        a.w = (b.x - a.x).max(0.0);
         ui.p.icon(g::RIGHT, b, 11.0, c.dim);
-        ui.spot(rect(b.x - 6.0, r.y, r.right() - b.x + 6.0, r.h), &format!("{title}: {}", tr("more")), 17.0, m);
+        ui.spot(b, &format!("{title}: {}", tr("more")), 17.0, m);
     }
     ui.text(title, rect(a.x, a.cy() - 18.0, a.w, 18.0), 13.0, 600, c.text);
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
@@ -170,7 +175,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
         Some(d) => &d.name,
         None => tr("On"),
     };
-    wide(ui, row[1], g::BLUETOOTH, "Bluetooth", sub, bt, Act::Bluetooth(!bt), n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
+    wide(ui, row[1], g::BLUETOOTH, tr("Bluetooth"), sub, bt, Act::Bluetooth(!bt), n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
     a.cut_top(8.0);
     let row = a.cut_top(62.0).columns(2, 8.0);
     let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
@@ -230,16 +235,31 @@ fn main(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
+    if st.cfg.general.replace_taskbar {
+        let label = match smooth_core::i18n::language_code() {
+            "zh-cn" => "刷新管理员托盘图标（需要授权）",
+            "zh-tw" => "重新整理系統管理員的圖示（需要授權）",
+            _ => "Refresh elevated tray icons (requires approval)",
+        };
+        ui.icon_button(foot.cut_right(36.), g::SHIELD, label, Act::RefreshTray).tip = Some(label.into());
+    }
     if let Some(b) = &st.battery {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
         foot.cut_left(6.0);
-        let left = b.minutes.map(|m| format!(" · {}", smooth_core::date::span(m as i64 * 60))).unwrap_or_default();
-        ui.text(&format!("{}%{left}", b.percent), foot, 12.5, 400, c.dim);
+        let left = b.minutes.map(|m| format!(" · {}", smooth_core::i18n::span(m as i64 * 60))).unwrap_or_default();
+        told(ui, &mut foot, &(smooth_core::i18n::percent(b.percent) + &left));
     } else if let Some(m) = st.in_use.microphone.first() {
         ui.p.icon(g::MIC, foot.cut_left(20.0), 14.0, c.warn);
         foot.cut_left(6.0);
-        ui.text(&format!("{} {}", st.app_name(m), tr("is listening")), foot, 12.5, 400, c.dim);
+        told(ui, &mut foot, &tr("{} is listening").replace("{}", &st.app_name(m)));
     }
+    wireless(ui, foot);
+}
+
+fn told(ui: &mut Ui, foot: &mut Rect, s: &str) {
+    let w = (ui.p.measure(s, 12.5, 400).ceil() + 1.0).min(foot.w);
+    ui.text(s, foot.cut_left(w), 12.5, 400, ui.c.dim);
+    foot.cut_left(super::charge::DEVICE_GAP.min(foot.w));
 }
 
 fn shortcuts(ui: &mut Ui, mut a: Rect) {
@@ -273,7 +293,16 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.wifi.unwrap_or(false);
     head(ui, &mut a, "Wi-Fi", st.net.wifi.map(|on| (on, Act::Wifi(!on))));
-    let foot = a.cut_bottom(36.0);
+    let mut foot = a.cut_bottom(36.0);
+    if on {
+        let refresh = foot.cut_left(132.0);
+        foot.cut_left(8.0);
+        if st.net.scanning {
+            ui.button(refresh, None, tr("Refreshing…"), Kind::Quiet, Act::None).glow = None;
+        } else {
+            ui.button(refresh, Some(g::REFRESH), tr("Refresh"), Kind::Normal, Act::RefreshWifi);
+        }
+    }
     ui.button(foot, None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network-wifi".into()));
     a.cut_bottom(10.0);
     if !on {
@@ -289,10 +318,21 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     }
 }
 
+pub(super) fn bt_label(connected: bool) -> &'static str {
+    if !connected {
+        return tr("Connect");
+    }
+    match smooth_core::i18n::language_code() {
+        "zh-cn" => "断开连接",
+        "zh-tw" => "中斷連線",
+        _ => "Disconnect",
+    }
+}
+
 fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.bluetooth.unwrap_or(false);
-    head(ui, &mut a, "Bluetooth", st.net.bluetooth.map(|on| (on, Act::Bluetooth(!on))));
+    head(ui, &mut a, tr("Bluetooth"), st.net.bluetooth.map(|on| (on, Act::Bluetooth(!on))));
     let foot = a.cut_bottom(36.0);
     ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
     a.cut_bottom(10.0);
@@ -317,13 +357,13 @@ fn power(ui: &mut Ui, mut a: Rect) {
         let col = if b.percent <= 15 && !b.plugged { c.bad } else { c.good };
         ui.p.ring(ring.cx(), ring.cy(), 18.0, 4.5, b.percent as f32 / 100.0, col, c.track);
         r.cut_left(12.0);
-        ui.text(&format!("{}%", b.percent), rect(r.x, r.cy() - 21.0, r.w, 22.0), 17.0, 600, c.text);
+        ui.text(&smooth_core::i18n::percent(b.percent), rect(r.x, r.cy() - 21.0, r.w, 22.0), 17.0, 600, c.text);
         let sub = if b.charging {
             tr("Charging").to_string()
         } else if b.plugged {
             tr("Plugged in").to_string()
         } else {
-            b.minutes.map_or(tr("On battery").to_string(), |m| format!("{} {}", smooth_core::date::span(m as i64 * 60), tr("left")))
+            b.minutes.map_or(tr("On battery").to_string(), |m| tr("{} left").replace("{}", &smooth_core::i18n::span(m as i64 * 60)))
         };
         ui.text(&sub, rect(r.x, r.cy() + 2.0, r.w, 18.0), 12.5, 400, c.dim);
     }
@@ -402,11 +442,28 @@ pub fn body(ui: &mut Ui, q: Quick) {
         }
         Quick::Bluetooth => {
             for d in &st.net.devices {
-                let mut r = a.cut_top(48.0).inset(12.0, 2.0);
+                let row = a.cut_top(48.0).inset(0., 2.);
+                let mut r = row.inset(12., 0.);
+                let pending = st.bt_pending.is_some_and(|(addr, _)| addr == d.addr);
+                let label = if pending {
+                    tr("Refreshing…")
+                } else if d.addr == 0 {
+                    tr("Settings")
+                } else {
+                    bt_label(d.connected)
+                };
+                let action = if d.addr == 0 { Act::Url("ms-settings:bluetooth".into()) } else { Act::BtToggle(d.addr, !d.connected) };
+                let s = ui.spot(row, &d.name, 11., action);
+                s.alt = Act::Open(What::Menu(Menu::Bluetooth(d.addr)));
+                s.detail = label.into();
+                if pending || d.addr == 0 {
+                    let width = ui.p.measure(label, 12., 600) + 10.;
+                    ui.right(label, r.cut_right(width), 12., 600, c.accent);
+                }
                 ui.p.icon(g::BLUETOOTH, r.cut_left(20.0), 15.0, if d.connected { c.accent } else { c.dim });
                 r.cut_left(12.0);
-                if let Some(b) = d.battery {
-                    ui.right(&format!("{b}%"), r.cut_right(44.0), 12.5, 600, c.dim);
+                if let Some(b) = level(st, d) {
+                    ui.right(&smooth_core::i18n::percent(b), r.cut_right(44.0), 12.5, 600, c.dim);
                 }
                 ui.text(&d.name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
                 ui.text(if d.connected { tr("Connected") } else { tr("Paired") }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
@@ -446,17 +503,24 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
         } else {
             ui.picture(&IconRef::App(s.exe.clone()), i);
         }
-        ui.spot(i, &format!("{} {name}", if s.muted { tr("Unmute") } else { tr("Mute") }), 9.0, Act::MuteApp(s.exe.clone(), !s.muted)).role = Role::Toggle(s.muted);
         r.cut_left(12.0);
+        let button = r.cut_right(36.0).center(34.0, 34.0);
+        r.cut_right(12.0);
+        ui.p.fill(button, 17.0, if s.muted { c.bad.alpha(0.2) } else { c.track });
+        ui.p.icon(level_glyph(s.volume, s.muted), button, 15.0, if s.muted { c.bad } else { c.text });
+        let label = format!("{} {name}", if s.muted { tr("Unmute") } else { tr("Mute") });
+        let spot = ui.spot(button, &label, 17.0, Act::MuteApp(s.exe.clone(), !s.muted));
+        (spot.role, spot.tip) = (Role::Toggle(s.muted), Some(label));
         let mut top = r.cut_top(24.0);
         ui.right(&if s.muted { tr("Muted").to_string() } else { percent(s.volume) }, top.cut_right(64.0), 11.5, 400, c.dim);
         ui.text(&name, top, 12.5, 600, c.text);
         let line = r.cut_top(18.0);
-        let v = if s.muted { 0.0 } else { s.volume };
+        let v = s.volume;
+        let ink = if s.muted { c.faint } else { c.accent };
         let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
         ui.p.fill(b, 3.0, c.track);
-        ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
-        ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
+        ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, ink);
+        ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, ink.mix(c.text, 0.35));
         let s = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
         s.role = Role::Slider;
         s.glow = None;
@@ -470,9 +534,9 @@ mod tests {
 
     #[test]
     fn mixer_keeps_volume_and_tray_in_place() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
-        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { flat: false, apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
         let closed = size(&st, ctx, Quick::Main);
         st.mixer = true;
         assert_eq!(size(&st, ctx, Quick::Main), closed);

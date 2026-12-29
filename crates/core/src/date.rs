@@ -66,6 +66,12 @@ impl Date {
     pub fn key(&self) -> String {
         format!("{:04}-{:02}-{:02}", self.y, self.m, self.d)
     }
+    pub fn day_first(&self) -> String {
+        format!("{:02}/{:02}/{:02}", self.d, self.m, self.y.rem_euclid(100))
+    }
+    pub fn month_first(&self) -> String {
+        format!("{:02}/{:02}/{:02}", self.m, self.d, self.y.rem_euclid(100))
+    }
     pub fn parse(s: &str) -> Option<Self> {
         let mut p = s.splitn(3, '-');
         let d = Self { y: p.next()?.parse().ok()?, m: p.next()?.parse().ok()?, d: p.next()?.get(..2)?.parse().ok()? };
@@ -88,6 +94,8 @@ pub fn clock(minutes: i64, h24: bool) -> String {
     let (h, m) = (minutes / 60 % 24, minutes % 60);
     if h24 {
         format!("{h}:{m:02}")
+    } else if crate::i18n::chinese() {
+        format!("{}{}:{m:02}", if h < 12 { "上午" } else { "下午" }, if h % 12 == 0 { 12 } else { h % 12 })
     } else {
         format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
     }
@@ -105,10 +113,21 @@ pub fn countdown(secs: i64) -> String {
 
 /// `4h 13m`, `8m`, `20s`.
 pub fn span(secs: i64) -> String {
+    let zh = crate::i18n::chinese();
     if (1..60).contains(&secs) {
-        return format!("{secs}s");
+        return format!("{secs}{}", if zh { "秒" } else { "s" });
     }
     let m = (secs.max(0) + 30) / 60;
+    if zh {
+        let (hour, minute) = if crate::i18n::language_code() == "zh-tw" { ("小時", "分鐘") } else { ("小时", "分钟") };
+        return match m {
+            0..60 => format!("{m}{minute}"),
+            60..1440 if m % 60 == 0 => format!("{}{hour}", m / 60),
+            60..1440 => format!("{}{hour}{}分", m / 60, m % 60),
+            _ if m / 60 % 24 == 0 => format!("{}天", m / 1440),
+            _ => format!("{}天{}{hour}", m / 1440, m / 60 % 24),
+        };
+    }
     if m >= 1440 {
         format!("{}d {}h", m / 1440, m / 60 % 24)
     } else if m >= 60 {
@@ -121,6 +140,7 @@ pub fn span(secs: i64) -> String {
 /// The same without rounding, for what somebody has asked for: `1m 30s`.
 pub fn exact(secs: i64) -> String {
     match secs {
+        61..3600 if secs % 60 != 0 && crate::i18n::chinese() => format!("{}分{}秒", secs / 60, secs % 60),
         61..3600 if secs % 60 != 0 => format!("{}m {}s", secs / 60, secs % 60),
         _ => span(secs),
     }
@@ -143,6 +163,8 @@ mod tests {
     #[test]
     fn formats() {
         assert_eq!(stamp(Date::new(2026, 12, 25).at(14 * 60 + 3) + 7), "2026-12-25 140307");
+        assert_eq!(Date::new(2026, 12, 25).day_first(), "25/12/26");
+        assert_eq!(Date::new(2027, 1, 3).month_first(), "01/03/27");
         assert_eq!(clock(0, false), "12:00 AM");
         assert_eq!(clock(13 * 60 + 5, false), "1:05 PM");
         assert_eq!(clock(13 * 60 + 5, true), "13:05");

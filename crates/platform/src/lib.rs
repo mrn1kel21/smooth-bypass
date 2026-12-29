@@ -5,15 +5,20 @@
 pub mod agents;
 pub mod apps;
 pub mod audio;
+mod bluetooth;
+pub mod charge;
 pub mod clipboard;
 pub mod files;
+mod hid;
 pub mod image;
 pub mod keys;
+pub mod language;
 pub mod media;
 pub mod net;
 pub mod notify;
 pub mod power;
 pub mod privacy;
+pub mod scroll;
 pub mod sqlite;
 pub mod stats;
 pub mod taskbar;
@@ -21,10 +26,10 @@ pub mod tray;
 pub mod util;
 pub mod wallpaper;
 pub mod web;
-pub mod wins;
-pub mod vpn;
-pub mod zapret;
 pub mod tg;
+pub mod vpn;
+pub mod wins;
+pub mod zapret;
 
 use std::sync::Arc;
 

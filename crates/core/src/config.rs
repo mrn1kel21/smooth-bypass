@@ -49,13 +49,14 @@ choice!(
     /// What the disk island tells: the space that is left, or how busy the drive is.
     DiskShows { Free, Activity }
 );
-choice!(Glass { Live, Wallpaper, Solid });
+choice!(Glass { Live, Wallpaper, Solid, Liquid });
 choice!(Theme { Dark, Light, Auto });
-choice!(MotionStyle { Springy, Calm });
+choice!(MotionStyle { Springy, Calm, Fluid });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
+choice!(DateStyle { Weekday, DayMonth, MonthDay });
+choice!(Reach { Listed, Others });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
-choice!(Lang { Auto, En, Pl, Ru });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
 
@@ -105,12 +106,30 @@ pub enum Island {
     ScreenTime,
     Wallpaper,
     Tray,
+    #[serde(rename = "desktop", alias = "show-desktop")]
+    ShowDesktop,
+    Charge,
     Vpn,
 }
 
 impl Island {
-    pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray, Island::Vpn];
+    pub const ALL: &'static [Island] = &[
+        Island::Status,
+        Island::Pill,
+        Island::Apps,
+        Island::Memory,
+        Island::Cpu,
+        Island::Disk,
+        Island::Network,
+        Island::Ai,
+        Island::Github,
+        Island::ScreenTime,
+        Island::Wallpaper,
+        Island::Tray,
+        Island::ShowDesktop,
+        Island::Charge,
+        Island::Vpn,
+    ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -120,6 +139,7 @@ impl Island {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub compact: Compact,
     pub general: General,
     pub look: Look,
     pub bar: Bar,
@@ -130,6 +150,7 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub scroll: Scroll,
     pub vpn: VpnCfg,
     pub zapret: ZapretCfg,
     pub tg: TgProxyCfg,
@@ -138,7 +159,8 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
-    pub language: Lang,
+    /// `auto`, or the code of one of the languages in `i18n`.
+    pub language: String,
     pub name: String,
     pub size: Size,
     pub replace_taskbar: bool,
@@ -148,6 +170,7 @@ pub struct General {
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
     pub clock: Clock,
+    pub date: DateStyle,
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
@@ -159,8 +182,24 @@ pub struct General {
 pub struct Look {
     pub theme: Theme,
     pub glass: Glass,
-    /// 0.3 (clear) – 0.95 (nearly solid).
+    /// 0 (nothing) – 0.95 (nearly solid).
     pub tint: f32,
+    /// Liquid Glass refraction strength (0 – 100).
+    pub glass_refraction: f32,
+    /// Liquid Glass bevel/lens depth in logical pixels (4 – 60).
+    pub glass_depth: f32,
+    /// Liquid Glass chromatic dispersion / RGB split (0 – 100).
+    pub glass_dispersion: f32,
+    /// Liquid Glass frost/diffusion blur radius (0 – 24).
+    pub glass_frost: f32,
+    /// Liquid Glass light direction in degrees (-180 – 180).
+    pub glass_light_angle: f32,
+    /// Liquid Glass specular highlight intensity (0 – 100).
+    pub glass_light_intensity: f32,
+    /// Liquid Glass inner bevel sheen spread (0 – 100).
+    pub glass_splay: f32,
+    /// Liquid Glass border hairline opacity (0 – 100; zero removes it).
+    pub glass_border: f32,
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
     pub font: String,
@@ -173,6 +212,11 @@ pub struct Look {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
+    pub shadow: BarShadow,
+    pub input_language: bool,
+    /// Percentage of the row's unused space to put before each island.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub positions: BTreeMap<Island, u8>,
     pub edge: Edge,
     pub order: Vec<Island>,
     pub all_screens: bool,
@@ -181,6 +225,7 @@ pub struct Bar {
     /// Open panels beside the bar without moving its islands.
     pub floating_panels: bool,
     pub hide: Hide,
+    pub hide_delay_ms: u16,
     /// Only while the bar never hides.
     pub reserve_space: bool,
     /// App icon size in device-independent pixels.
@@ -194,6 +239,8 @@ pub struct Bar {
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
+    pub start_folders: Vec<Vec<String>>,
+    pub collapsed: [bool; 3],
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
 }
@@ -220,6 +267,7 @@ impl Bar {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Home {
+    pub online_covers: bool,
     pub media: bool,
     pub timer: bool,
     pub stash: bool,
@@ -250,8 +298,10 @@ pub struct SearchCfg {
 #[serde(default)]
 pub struct Alerts {
     pub do_not_disturb: bool,
+    pub low_charge: bool,
     pub in_pill: bool,
     pub codes: bool,
+    /// Zero keeps a notification in the pill until explicitly handled.
     pub seconds: u32,
     pub agents: Agents,
     /// Screenshots wait in the pill for a moment, to be dragged somewhere.
@@ -279,6 +329,8 @@ pub struct Feeds {
 pub struct Ai {
     /// Read what T3 Code knows.
     pub t3: bool,
+    /// Read what the Claude app and Claude Code tell.
+    pub claude: bool,
     pub codex: bool,
     /// Files and https addresses with numbers of one's own.
     pub sources: Vec<String>,
@@ -313,10 +365,39 @@ pub struct TgProxyCfg {
     pub default_domains: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Feel {
+    pub step: f64,
+    pub step_sideways: f64,
+    pub friction: f64,
+    pub boost: f64,
+    pub soften_ms: f64,
+    pub shift_sideways: bool,
+    pub reverse: bool,
+    pub reverse_sideways: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scroll {
+    pub on: bool,
+    pub reach: Reach,
+    pub apps: Vec<String>,
+    pub except: Vec<String>,
+    pub boost_window_ms: f64,
+    pub boost_curve: f64,
+    pub max_speed: f64,
+    pub stop_speed: f64,
+    pub at_once: f64,
+    pub feel: Feel,
+    pub own: BTreeMap<String, Feel>,
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
-            language: Lang::Auto,
+            language: crate::i18n::AUTO.into(),
             name: String::new(),
             size: Size::Normal,
             replace_taskbar: true,
@@ -325,11 +406,15 @@ impl Default for General {
             media_keys: true,
             clips_key: true,
             clock: Clock::Auto,
+            date: DateStyle::Weekday,
             week_starts_monday: true,
             welcomed: false,
             updates: false,
         }
     }
+}
+impl Look {
+    pub const THICKEST: f32 = 0.95;
 }
 impl Default for Look {
     fn default() -> Self {
@@ -337,6 +422,14 @@ impl Default for Look {
             theme: Theme::Auto,
             glass: Glass::Live,
             tint: 0.62,
+            glass_refraction: 70.0,
+            glass_depth: 23.0,
+            glass_dispersion: 24.0,
+            glass_frost: 0.0,
+            glass_light_angle: -180.0,
+            glass_light_intensity: 0.0,
+            glass_splay: 40.0,
+            glass_border: 9.0,
             accent: String::new(),
             font: String::new(),
             style: MotionStyle::Springy,
@@ -346,16 +439,95 @@ impl Default for Look {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Compact {
+    pub inset: u8,
+    pub enabled: bool,
+    pub edge: Edge,
+    pub position: u8,
+    pub time: bool,
+    pub date: bool,
+    pub battery: bool,
+    pub language: bool,
+    pub status: bool,
+}
+impl Default for Compact {
+    fn default() -> Self {
+        Self { inset: 0, enabled: false, edge: Edge::Bottom, position: 100, time: true, date: true, battery: true, language: true, status: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarShadow {
+    pub x: i16,
+    pub y: i16,
+    pub opacity: u8,
+}
+impl BarShadow {
+    pub const RANGE: i16 = 24;
+}
+impl Default for BarShadow {
+    fn default() -> Self {
+        Self { x: 0, y: 6, opacity: 100 }
+    }
+}
+
+impl Bar {
+    pub fn position(&self, island: Island) -> u8 {
+        if island == Island::ShowDesktop && self.positions.is_empty() && self.order.last() == Some(&island) {
+            return 100;
+        }
+        self.positions.get(&island).copied().unwrap_or(50).min(100)
+    }
+
+    /// There is always room for the islands in order, even on a smaller screen.
+    pub fn position_island(&mut self, island: Island, value: u8) {
+        let Some(at) = self.order.iter().position(|i| *i == island) else { return };
+        // Read automatic positions before inserting the first custom value.
+        let mut positions = BTreeMap::new();
+        for (n, &i) in self.order.iter().enumerate() {
+            let old = self.position(i);
+            let v = if n < at {
+                old.min(value)
+            } else if n > at {
+                old.max(value)
+            } else {
+                value
+            };
+            positions.insert(i, v.min(100));
+        }
+        self.positions = positions;
+    }
+
+    fn repair_positions(&mut self) {
+        if self.positions.is_empty() {
+            return;
+        }
+        // On reorder, the new occupants inherit their slots' spacing.
+        let mut v: Vec<_> = self.order.iter().map(|i| self.position(*i)).collect();
+        v.sort_unstable();
+        // An explicit 50% keeps the desktop button in the row. Dropping it
+        // would restore automatic corner placement when every slot is at 50%.
+        self.positions = self.order.iter().copied().zip(v).filter(|(i, x)| *x != 50 || *i == Island::ShowDesktop).collect();
+    }
+}
+
 impl Default for Bar {
     fn default() -> Self {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Vpn, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Status, Pill, Vpn, Apps, Ai, ShowDesktop],
+            input_language: true,
+            shadow: BarShadow::default(),
+            positions: BTreeMap::new(),
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
             hide: Hide::Never,
+            hide_delay_ms: 400,
             reserve_space: true,
             icon_size: 26.0,
             magnify: true,
@@ -366,13 +538,15 @@ impl Default for Bar {
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
+            start_folders: vec![],
+            collapsed: [false; 3],
             tray_pins: vec![],
         }
     }
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { online_covers: false, media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {
@@ -387,7 +561,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { low_charge: false, do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
     }
 }
 impl Default for Games {
@@ -401,34 +575,45 @@ impl Default for Feeds {
     }
 }
 
-impl Default for Ai {
-    fn default() -> Self {
-        Self { t3: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
-    }
-}
 impl Default for VpnCfg {
     fn default() -> Self {
-        Self {
-            subscription_url: String::new(),
-            last_server: String::new(),
-            system_proxy: true,
-        }
+        Self { subscription_url: String::new(), last_server: String::new(), system_proxy: true }
     }
 }
 impl Default for ZapretCfg {
     fn default() -> Self {
-        Self {
-            dir: r"C:\zapret-discord-youtube-2.0.0".into(),
-            last_config: "general (ALT).bat".into(),
-        }
+        Self { dir: r"C:\zapret-discord-youtube-2.0.0".into(), last_config: "general (ALT).bat".into() }
     }
 }
 impl Default for TgProxyCfg {
     fn default() -> Self {
+        Self { port: 1443, secret: String::new(), default_domains: false }
+    }
+}
+impl Default for Ai {
+    fn default() -> Self {
+        Self { t3: true, claude: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+    }
+}
+impl Default for Feel {
+    fn default() -> Self {
+        Self { step: 1.25, step_sideways: 1.15, friction: 7.2, boost: 2.0, soften_ms: 20.0, shift_sideways: true, reverse: false, reverse_sideways: false }
+    }
+}
+impl Default for Scroll {
+    fn default() -> Self {
         Self {
-            port: 1443,
-            secret: String::new(),
-            default_domains: false,
+            on: false,
+            reach: Reach::Listed,
+            apps: ["chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"].map(String::from).to_vec(),
+            except: vec![],
+            boost_window_ms: 115.0,
+            boost_curve: 1.6,
+            max_speed: 4000.0,
+            stop_speed: 23.0,
+            at_once: 0.35,
+            feel: Feel::default(),
+            own: BTreeMap::new(),
         }
     }
 }
@@ -462,6 +647,7 @@ impl Config {
             toml::Value::Table(good).try_into().unwrap_or_default()
         }
         let mut c = Config {
+            compact: section(&t, "compact"),
             general: section(&t, "general"),
             look: section(&t, "look"),
             bar: section(&t, "bar"),
@@ -472,6 +658,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            scroll: section(&t, "scroll"),
             vpn: section(&t, "vpn"),
             zapret: section(&t, "zapret"),
             tg: section(&t, "tg"),
@@ -479,7 +666,18 @@ impl Config {
         c.repair();
         c
     }
+    /// Does anything need the notifications of other programs? If not, nobody reads them.
+    pub fn reads_notifications(&self) -> bool {
+        self.home.notifications || self.alerts.in_pill || self.alerts.codes
+    }
     pub fn repair(&mut self) {
+        // A language this version does not have, from a newer one or a typo, follows the system.
+        if self.general.language == "zh" {
+            self.general.language = "zh-cn".into();
+        }
+        if crate::i18n::find(&self.general.language).is_none() {
+            self.general.language = crate::i18n::AUTO.into();
+        }
         let mut seen = std::collections::HashSet::new();
         self.bar.order.retain(|i| seen.insert(*i));
         for (must, at) in [(Island::Pill, self.bar.order.len() / 2), (Island::Status, 0), (Island::Apps, usize::MAX)] {
@@ -487,12 +685,30 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
-        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+        self.bar.repair_positions();
+        self.scroll.repair();
+        crate::knob::Knob::ALL.iter().for_each(|k| k.repair(&mut self.look));
+        self.bar.hide_delay_ms = self.bar.hide_delay_ms.min(3000);
+        let shadow = &mut self.bar.shadow;
+        shadow.opacity = shadow.opacity.min(100);
+        shadow.x = shadow.x.clamp(-BarShadow::RANGE, BarShadow::RANGE);
+        shadow.y = shadow.y.clamp(-BarShadow::RANGE, BarShadow::RANGE);
+        self.compact.position = self.compact.position.min(100);
+        self.compact.inset = self.compact.inset.min(50);
+        let pins = self.bar.start_pins.as_deref().unwrap_or_default();
+        let mut assigned = std::collections::HashSet::new();
+        self.bar.start_folders.retain_mut(|f| {
+            f.retain(|id| pins.contains(id) && assigned.insert(id.clone()));
+            f.len() >= 2
+        });
+        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0., Look::THICKEST) } else { 0.62 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
-        self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
+        if self.alerts.seconds != 0 {
+            self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
+        }
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
         if self.tg.port == 0 {
             self.tg.port = 1443;
@@ -516,6 +732,82 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn fluid_style_ignores_legacy_slider() {
+        for value in [0., 1., 2.] {
+            let c = Config::parse(&format!("[look]\nstyle = \"fluid\"\nflex = {value:.1}\n"));
+            assert_eq!(c.look.style, MotionStyle::Fluid);
+        }
+    }
+    #[test]
+    fn liquid_keeps_tint() {
+        for tint in [0., 0.1, 0.3, 0.95] {
+            let c = Config::parse(&format!("[look]\nglass = \"liquid\"\ntint = {tint:.2}\n"));
+            assert_eq!(c.look.tint, tint);
+        }
+    }
+    #[test]
+    fn shadow_defaults_bounds_and_persistence() {
+        assert_eq!(Config::parse("[bar]").bar.shadow, BarShadow::default());
+        let cfg = Config::parse("[bar.shadow]\nx=-100\ny=99\nopacity=128");
+        assert_eq!(cfg.bar.shadow, BarShadow { x: -24, y: 24, opacity: 100 });
+        let custom = Config::parse("[bar.shadow]\nx=8\ny=-15\nopacity=0");
+        assert_eq!(Config::parse(&toml::to_string_pretty(&custom).unwrap()).bar.shadow, BarShadow { x: 8, y: -15, opacity: 0 });
+    }
+    #[test]
+    fn compact_and_start_preferences_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.compact.enabled = true;
+        cfg.compact.inset = 20;
+        cfg.compact.position = 14;
+        cfg.compact.time = false;
+        cfg.bar.start_pins = Some(vec!["a".into(), "b".into(), "c".into()]);
+        cfg.bar.start_folders = vec![vec!["a".into(), "b".into()]];
+        cfg.bar.collapsed = [true, false, true];
+        assert_eq!(Config::parse(&toml::to_string_pretty(&cfg).unwrap()), cfg);
+        cfg.bar.start_pins.as_mut().unwrap().remove(0);
+        cfg.repair();
+        assert!(cfg.bar.start_folders.is_empty());
+        assert_eq!(cfg.bar.start_pins.unwrap(), ["b", "c"]);
+    }
+
+    #[test]
+    fn desktop_position_survives_save_and_reset() {
+        use Island::ShowDesktop;
+        let mut cfg = Config::default();
+        assert_eq!(cfg.bar.position(ShowDesktop), 100);
+        cfg.bar.position_island(Island::Status, 25);
+        cfg.repair();
+        assert_eq!(cfg.bar.position(ShowDesktop), 100);
+        cfg.bar.positions.clear();
+        for value in [75, 50, 49, 50, 100, 50] {
+            cfg.bar.position_island(ShowDesktop, value);
+            cfg.repair();
+            cfg = Config::parse(&toml::to_string_pretty(&cfg).unwrap());
+            assert_eq!(cfg.bar.position(ShowDesktop), value);
+        }
+        cfg.bar.positions.clear();
+        assert_eq!(cfg.bar.position(ShowDesktop), 100);
+        cfg.bar.order.rotate_right(1);
+        assert_eq!(cfg.bar.position(ShowDesktop), 50);
+    }
+
+    #[test]
+    fn position_roundtrip_and_reorder() {
+        use Island::*;
+        let mut c = Config::parse("[bar]\norder = ['status','pill','apps']");
+        assert!(c.bar.input_language);
+        c.bar.input_language = false;
+        c.bar.position_island(Status, 0);
+        c.bar.position_island(Apps, 100);
+        c.repair();
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        c.bar.order.reverse();
+        c.repair();
+        assert_eq!([Apps, Pill, Status].map(|i| c.bar.position(i)), [0, 50, 100]);
+        c.bar.position_island(Apps, 77);
+        assert_eq!([Apps, Pill, Status].map(|i| c.bar.position(i)), [77, 77, 100]);
+    }
+    #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");
         assert!(!c.bar.middle_click_closes);
@@ -528,11 +820,13 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut c = Config::default();
+        c.general.language = "zh-cn".into();
         c.bar.icons.insert("app".into(), "C:\\x.png".into());
         c.weather.town = Some(Town { name: "Łódź".into(), region: "PL".into(), lat: 51.7, lon: 19.4 });
         c.bar.pins = Some(vec!["a".into()]);
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
+        assert!(c.bar.order.contains(&Island::ShowDesktop));
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 
@@ -552,6 +846,31 @@ mod tests {
         c.bar.toggle_tray_pin("app:chat:1");
         assert_eq!(c.bar.order.last(), Some(&Island::Tray));
         assert_eq!(c.bar.order.iter().filter(|i| **i == Island::Tray).count(), 1);
+    }
+    #[test]
+    fn old_smooth_u_settings_survive_upgrade() {
+        let cfg = Config::parse(
+            r#"
+            [general]
+            language = "zh"
+            [bar]
+            order = ["desktop", "pill", "apps", "status", "show-desktop"]
+            input_language = false
+        "#,
+        );
+        assert_eq!(cfg.general.language, "zh-cn");
+        assert_eq!(cfg.bar.order[0], Island::ShowDesktop);
+        assert_eq!(cfg.bar.order.iter().filter(|&&i| i == Island::ShowDesktop).count(), 1);
+        assert!(!cfg.bar.input_language);
+    }
+    #[test]
+    fn languages_round_trip() {
+        for lang in ["auto", "en", "pl", "ru"] {
+            let c = Config::parse(&format!("[general]\nlanguage = \"{lang}\"\n"));
+            assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+            assert_eq!(c.general.language, lang);
+        }
+        assert_eq!(Config::parse("[general]\nlanguage = \"unknown\"\n").general.language, "auto");
     }
     #[test]
     fn one_bad_value_costs_one_value() {
@@ -578,7 +897,8 @@ mod tests {
     }
     #[test]
     fn values_are_clamped() {
-        let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
+        let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 1\n");
+        assert_eq!(Config::parse("[alerts]\nseconds = 0\n").alerts.seconds, 0);
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
     }

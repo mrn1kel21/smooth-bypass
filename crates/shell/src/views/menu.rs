@@ -22,6 +22,8 @@ const VPN_HEAD: f32 = 26.0;
 const VPN_LIST_MAX_H: f32 = 340.0;
 /// Marks a line that only says something.
 const QUESTION: char = ' ';
+/// Leaves the place of the icon empty.
+const NONE: char = '\0';
 
 /// Names what the uninstaller belongs to, which may be more than the app that was clicked.
 pub fn question(st: &State, id: &str) -> String {
@@ -31,7 +33,6 @@ pub fn question(st: &State, id: &str) -> String {
     };
     tr("Uninstall {}?").replace("{}", &name)
 }
-
 fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
     let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false, flag: None, checked: false });
     let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true, flag: None, checked: false });
@@ -69,11 +70,15 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             v
         }
+        Menu::Folder(id) => vec![i(g::APPS, tr("Ungroup folder"), Act::Ungroup(id.clone()))],
         Menu::StartApp(id) => {
             let [run, pins, gone] = search::with_app(st, id);
             let mut v = vec![i(g::WINDOW, tr("Open"), Act::Launch(id.clone()))];
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
+            if st.cfg.bar.start_folders.iter().any(|f| f.contains(id)) {
+                v.push(i(g::FOLDER, tr("Remove from folder"), Act::Extract(id.clone())));
+            }
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             if !gone.is_empty() {
                 v.push(None);
@@ -89,10 +94,19 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         Menu::File(path) => {
             vec![i(g::WINDOW, tr("Open"), Act::Url(path.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())), i(g::COPY, tr("Copy the path"), Act::Copy(path.clone()))]
         }
+        Menu::Keyboard => {
+            let mut v = vec![i(QUESTION, tr("Keyboard layout"), Act::None)];
+            for k in &st.input.choices {
+                let glyph = if k.key == st.input.active.key { g::CHECK } else { g::KEYBOARD };
+                v.push(i(glyph, &k.label, Act::ChooseKeyboard(k.key)));
+            }
+            v.extend([None, i(g::SETTINGS, tr("Language and keyboard settings"), Act::Url("ms-settings:regionlanguage".into()))]);
+            v
+        }
         Menu::Bar => {
             let mut v = vec![];
             if st.update.newer().is_some() {
-                v = vec![i(g::DOWNLOAD, tr("Update Smooth"), Act::Open(What::Update)), None];
+                v = vec![i(g::DOWNLOAD, tr("Update Smooth U"), Act::Open(What::Update)), None];
             }
             v.extend([
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
@@ -103,6 +117,25 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 None,
                 i(g::CLOSE, tr("Quit"), Act::Quit),
             ]);
+            v
+        }
+        Menu::Bluetooth(addr) => {
+            let mut v = vec![];
+            if let Some(d) = st.net.devices.iter().find(|d| d.addr != 0 && d.addr == *addr) {
+                v.push(i(g::BLUETOOTH, super::quick::bt_label(d.connected), Act::BtToggle(*addr, !d.connected)));
+            }
+            v.push(i(g::SETTINGS, tr("Bluetooth and devices"), Act::Url("ms-settings:bluetooth".into())));
+            v
+        }
+        Menu::Language => {
+            let now = st.cfg.general.language.as_str();
+            let line = |code: &str, label: &str| {
+                let chosen = code.to_string();
+                let act = Act::Set(std::rc::Rc::new(move |c: &mut smooth_core::config::Config| c.general.language = chosen.clone()));
+                i(if now == code { g::CHECK } else { NONE }, label, act)
+            };
+            let mut v = vec![line(smooth_core::i18n::AUTO, tr("Auto"))];
+            v.extend(smooth_core::i18n::locales().iter().map(|l| line(l.code, l.name())));
             v
         }
         Menu::Power => vec![
@@ -148,16 +181,12 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.push(bad(g::DELETE, tr("Delete"), Act::StashDelete(*id)));
             v
         }
-        Menu::Vpn | Menu::VpnGroup(..) | Menu::Zapret => vec![],
+        Menu::Vpn | Menu::Zapret => vec![],
         Menu::TgProxy => {
             use smooth_core::tg::TgStatus;
             let on = st.tg.status == TgStatus::On;
             vec![
-                if on {
-                    bad(g::STOP, tr("Disable TG WS"), Act::TgToggle)
-                } else {
-                    i(g::PLAY, tr("Enable TG WS"), Act::TgToggle)
-                },
+                if on { bad(g::STOP, tr("Disable TG WS"), Act::TgToggle) } else { i(g::PLAY, tr("Enable TG WS"), Act::TgToggle) },
                 None,
                 i(g::SEND, tr("Open in Telegram"), Act::TgOpen),
                 i(g::COPY, tr("Copy proxy link"), Act::TgCopyLink),
@@ -184,48 +213,25 @@ fn vpn_rows(st: &State) -> Vec<VpnRow> {
         rows.push(VpnRow::Header(format!("{} ({})", grp.label(), list.len())));
         for (idx, name, _) in list {
             let (flag, clean) = smooth_core::vpn::strip_flag(name);
-            rows.push(VpnRow::Server {
-                idx: *idx,
-                name: clean.into(),
-                flag,
-                checked: st.vpn.active == Some(*idx),
-            });
+            rows.push(VpnRow::Server { idx: *idx, name: clean.into(), flag, checked: st.vpn.active == Some(*idx) });
         }
     }
     rows
 }
 
 fn vpn_rows_height(rows: &[VpnRow]) -> f32 {
-    rows.iter()
-        .map(|r| match r {
-            VpnRow::Header(_) => VPN_HEAD,
-            VpnRow::Server { .. } => ROW,
-        })
-        .sum()
+    rows.iter().map(|r| match r { VpnRow::Header(_) => VPN_HEAD, VpnRow::Server { .. } => ROW }).sum()
 }
 
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
     if matches!(m, Menu::Zapret) {
-        let max_label = st
-            .zapret
-            .configs
-            .iter()
-            .map(|(_, name)| sh.measure(name, 13.0, 400, None).0)
-            .fold(170.0_f32, f32::max)
-            .min(320.0);
+        let max_label = st.zapret.configs.iter().map(|(_, name)| sh.measure(name, 13.0, 400, None).0).fold(170.0_f32, f32::max).min(320.0);
         let list_h = (st.zapret.configs.len() as f32 * ROW).min(VPN_LIST_MAX_H);
         return (max_label.ceil() + 104.0, 14.0 + 2.0 * (ROW + GAP) + list_h);
     }
     if matches!(m, Menu::Vpn) {
         let rows = vpn_rows(st);
-        let max_label = rows
-            .iter()
-            .filter_map(|r| match r {
-                VpnRow::Server { name, .. } => Some(sh.measure(name, 13.0, 400, None).0),
-                VpnRow::Header(_) => None,
-            })
-            .fold(160.0_f32, f32::max)
-            .min(320.0);
+        let max_label = rows.iter().filter_map(|r| match r { VpnRow::Server { name, .. } => Some(sh.measure(name, 13.0, 400, None).0), VpnRow::Header(_) => None }).fold(160.0_f32, f32::max).min(320.0);
         let list_h = vpn_rows_height(&rows).min(VPN_LIST_MAX_H);
         return (max_label.ceil() + 104.0, 14.0 + 2.0 * (ROW + GAP) + list_h);
     }
@@ -241,78 +247,59 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         use smooth_core::zapret::ZapretStatus;
         let c = ui.c;
         let mut a = ui.p.area().inset(7.0, 7.0);
-
-        // Верх: Включить / Отключить Zapret
         let top = a.cut_top(ROW);
         let (gl, label, bad) = if ui.st.zapret.status == ZapretStatus::On {
-            (g::STOP, "Отключить Zapret", true)
+            (g::STOP, tr("Disable Zapret"), true)
         } else {
-            (g::PLAY, "Включить Zapret", false)
+            (g::PLAY, tr("Enable Zapret"), false)
         };
         ui.spot(top, label, 11.0, Act::ZapretToggle);
         let mut q = top.inset(11.0, 0.0);
         ui.p.icon(gl, q.cut_left(16.0), 14.0, if bad { c.bad } else { c.dim });
         q.cut_left(12.0);
         ui.text(label, q, 13.0, 400, if bad { c.bad } else { c.text });
-
         let sep = a.cut_top(GAP);
         ui.p.fill(rect(sep.x + 8.0, sep.cy() - 0.5, sep.w - 16.0, 1.0), 0.0, c.line);
-
-        // Низ: Настройки (service.bat)
         let bot = a.cut_bottom(ROW);
-        ui.spot(bot, "Настройки", 11.0, Act::ZapretSettings);
+        ui.spot(bot, tr("Settings"), 11.0, Act::ZapretSettings);
         let mut q = bot.inset(11.0, 0.0);
         ui.p.icon(g::SETTINGS, q.cut_left(16.0), 14.0, c.dim);
         q.cut_left(12.0);
-        ui.text("Настройки", q, 13.0, 400, c.text);
-
+        ui.text(tr("Settings"), q, 13.0, 400, c.text);
         let sep2 = a.cut_bottom(GAP);
         ui.p.fill(rect(sep2.x + 8.0, sep2.cy() - 0.5, sep2.w - 16.0, 1.0), 0.0, c.line);
-
-        // Середина: скроллируемый список конфигов
-        let total = ui.st.zapret.configs.len() as f32 * ROW;
-        ui.out.body = Some((a, total));
+        ui.out.body = Some((a, ui.st.zapret.configs.len() as f32 * ROW));
         return;
     }
-
     if matches!(m, Menu::Vpn) {
         use smooth_core::vpn::VpnStatus;
         let c = ui.c;
         let mut a = ui.p.area().inset(7.0, 7.0);
-
-        // Закреплённый верх: Включить / Отключить VPN
         let top = a.cut_top(ROW);
         let (gl, label, bad) = if ui.st.vpn.status == VpnStatus::On {
-            (g::STOP, "Отключить VPN", true)
+            (g::STOP, tr("Disable VPN"), true)
         } else {
-            (g::PLAY, "Включить VPN", false)
+            (g::PLAY, tr("Enable VPN"), false)
         };
         ui.spot(top, label, 11.0, Act::VpnToggle);
         let mut q = top.inset(11.0, 0.0);
         ui.p.icon(gl, q.cut_left(16.0), 14.0, if bad { c.bad } else { c.dim });
         q.cut_left(12.0);
         ui.text(label, q, 13.0, 400, if bad { c.bad } else { c.text });
-
         let sep = a.cut_top(GAP);
         ui.p.fill(rect(sep.x + 8.0, sep.cy() - 0.5, sep.w - 16.0, 1.0), 0.0, c.line);
-
-        // Закреплённый низ: Обновить подписку
         let bot = a.cut_bottom(ROW);
-        ui.spot(bot, "Обновить подписку", 11.0, Act::VpnRefresh);
+        let rlabel = if ui.st.vpn.refreshing { tr("Refreshing…") } else { tr("Refresh subscription") };
+        ui.spot(bot, rlabel, 11.0, Act::VpnRefresh);
         let mut q = bot.inset(11.0, 0.0);
         ui.p.icon(g::RESTART, q.cut_left(16.0), 14.0, c.dim);
         q.cut_left(12.0);
-        ui.text("Обновить подписку", q, 13.0, 400, c.text);
-
+        ui.text(rlabel, q, 13.0, 400, c.text);
         let sep2 = a.cut_bottom(GAP);
         ui.p.fill(rect(sep2.x + 8.0, sep2.cy() - 0.5, sep2.w - 16.0, 1.0), 0.0, c.line);
-
-        // Середина: единый скроллируемый список всех серверов
-        let total = vpn_rows_height(&vpn_rows(ui.st));
-        ui.out.body = Some((a, total));
+        ui.out.body = Some((a, vpn_rows_height(&vpn_rows(ui.st))));
         return;
     }
-
     let c = ui.c;
     let mut a = ui.p.area().inset(7.0, 7.0);
     for i in items(ui.st, ui.ctx.monitor, m) {
@@ -331,10 +318,12 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         let col = if i.bad { c.bad } else { c.text };
         if let Some(code) = i.flag {
             draw_flag(ui, rect(q.x, q.cy() - 6.0, 18.0, 12.0), code);
-            q.cut_left(18.0);
-            q.cut_left(10.0);
+            q.cut_left(28.0);
         } else {
-            ui.p.icon(i.glyph, q.cut_left(16.0), 14.0, if i.bad { c.bad } else { c.dim });
+            let place = q.cut_left(16.0);
+            if i.glyph != NONE {
+                ui.p.icon(i.glyph, place, 14.0, if i.bad { c.bad } else { c.dim });
+            }
             q.cut_left(12.0);
         }
         if i.checked {
@@ -350,7 +339,6 @@ pub fn body(ui: &mut Ui, m: &Menu) {
         let c = ui.c;
         let mut a = ui.p.area();
         a.cut_right(10.0);
-
         for (idx, name) in &ui.st.zapret.configs {
             let r = a.cut_top(ROW);
             ui.spot(r, name, 11.0, Act::ZapretPick(*idx));
@@ -365,15 +353,12 @@ pub fn body(ui: &mut Ui, m: &Menu) {
         }
         return;
     }
-
     if !matches!(m, Menu::Vpn) {
         return;
     }
     let c = ui.c;
     let mut a = ui.p.area();
-    // Оставляем 10px справа под тонкий скроллбар, чтобы не налезал на галочку
     a.cut_right(10.0);
-
     for row in vpn_rows(ui.st) {
         match row {
             VpnRow::Header(title) => {
@@ -386,8 +371,7 @@ pub fn body(ui: &mut Ui, m: &Menu) {
                 let mut q = r.inset(11.0, 0.0);
                 if let Some(code) = flag {
                     draw_flag(ui, rect(q.x, q.cy() - 6.0, 18.0, 12.0), code);
-                    q.cut_left(18.0);
-                    q.cut_left(10.0);
+                    q.cut_left(28.0);
                 } else {
                     ui.p.icon(g::GLOBE, q.cut_left(16.0), 14.0, c.dim);
                     q.cut_left(12.0);
@@ -406,7 +390,6 @@ pub fn draw_flag(ui: &mut Ui, r: smooth_core::Rect, code: [u8; 2]) {
     use smooth_core::color::rgb;
     let p = &ui.p;
     let (x, y, w, h) = (r.x, r.y, r.w, r.h);
-
     match &code {
         b"EU" => {
             p.fill(r, 0.0, rgb(0x003399));

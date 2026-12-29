@@ -4,6 +4,10 @@
 //! compositor, and everything else is an expression of them, so no part can lag behind another.
 use crate::effect::Effect;
 use crate::gfx::Gfx;
+use crate::{
+    liquid_gpu::{GpuLens, LiquidGpu},
+    Bitmap, Layer,
+};
 use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::{Color, Palette};
 use smooth_shapes::{rect, Rect};
@@ -15,6 +19,11 @@ use windows::Foundation::{IReference, PropertyValue, TimeSpan};
 use windows::Graphics::Effects::IGraphicsEffectSource;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
+
+mod liquid;
+mod optical;
+use liquid::*;
+use optical::Lens;
 
 pub fn ui_color(c: Color) -> windows::UI::Color {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -37,10 +46,52 @@ pub enum Backdrop {
     Solid,
 }
 
+/// Liquid Glass optical parameters (adapted from `SaMaili/liquid-glass-renderer`'s
+/// `background-refraction-edge.frag` / `background-all.frag` math).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Liquid {
+    /// Refraction displacement strength, 0–100.
+    pub refraction: f32,
+    /// Bevel/lens depth in logical pixels, 4–60.
+    pub depth: f32,
+    /// Chromatic aberration (RGB split) strength, 0–100.
+    pub dispersion: f32,
+    /// Diffusion blur radius inside the glass, 0–24.
+    pub frost: f32,
+    /// Light direction in degrees, -180–180.
+    pub light_angle: f32,
+    /// Specular rim & caustic intensity, 0–100.
+    pub light_intensity: f32,
+    /// Inner bevel sheen spread, 0–100.
+    pub splay: f32,
+    /// Subtle outer/inner glass border outline opacity, 0–100 (0 removes the border).
+    pub border: f32,
+}
+
 pub struct GlassStyle {
+    scale: f32,
     pub backdrop: Backdrop,
     pub shadow: CompositionNineGridBrush,
     pub shadow_reach: f32,
+    pub liquid: Option<Liquid>,
+    pub wall: Option<Rc<Bitmap>>,
+    pub flex: f32,
+    pub fade: Duration,
+}
+
+fn rounded(c: &Compositor, expr: impl Fn(&HSTRING) -> Result<ExpressionAnimation>, (x, y): (&str, &str), inset: f32) -> Result<RectangleClip> {
+    let clip = c.CreateRectangleClip()?;
+    let run = |name: String, e: String| clip.StartAnimation(&HSTRING::from(name), &expr(&HSTRING::from(e))?);
+    run("Left".into(), format!("{x} + {inset}"))?;
+    run("Top".into(), format!("{y} + {inset}"))?;
+    run("Right".into(), format!("{x} + Max(g.w - {inset}, {inset})"))?;
+    run("Bottom".into(), format!("{y} + Max(g.h - {inset}, {inset})"))?;
+    for corner in ["TopLeft", "TopRight", "BottomLeft", "BottomRight"] {
+        for axis in ["X", "Y"] {
+            run(format!("{corner}Radius{axis}"), format!("Max(Min(g.r, Min(g.w, g.h) / 2) - {inset}, 0)"))?;
+        }
+    }
+    Ok(clip)
 }
 
 impl GlassStyle {
@@ -55,7 +106,7 @@ impl GlassStyle {
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+        Ok(GlassStyle { scale, backdrop, shadow: nine, shadow_reach: reach, liquid: None, flex: 1., wall: None, fade: Duration::ZERO })
     }
 }
 
@@ -86,6 +137,20 @@ pub struct Shape {
     pub radius: f32,
 }
 
+#[derive(Clone)]
+pub struct Pane {
+    /// Clipped to the shape; its origin is the overlay's origin.
+    pub content: ContainerVisual,
+    /// Not clipped; its origin is the overlay's origin too.
+    pub above: ContainerVisual,
+}
+
+impl Pane {
+    fn new(c: &Compositor) -> Result<Pane> {
+        Ok(Pane { content: c.CreateContainerVisual()?, above: c.CreateContainerVisual()? })
+    }
+}
+
 pub struct Glass {
     gfx: Rc<Gfx>,
     pub root: ContainerVisual,
@@ -93,11 +158,10 @@ pub struct Glass {
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     shadow: SpriteVisual,
+    shadow_tuning: Cell<Option<(f32, f32, f32)>>,
     rim: ShapeVisual,
-    /// Clipped to the shape; its origin is the overlay's origin.
-    pub content: ContainerVisual,
-    /// Not clipped; its origin is the overlay's origin too.
-    pub above: ContainerVisual,
+    pub own: Pane,
+    lens: RefCell<Option<Lens>>,
     anchor: Cell<(f32, f32)>,
     values: RefCell<[Animated; 5]>,
     visible: Cell<bool>,
@@ -106,6 +170,11 @@ pub struct Glass {
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
+    unit: Cell<f32>,
+    thick: RefCell<Animated>,
+    flex: RefCell<Animated>,
+    limber: Cell<f32>,
+    tinted: Cell<Option<(Color, Color)>>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -117,43 +186,37 @@ impl Glass {
         for n in NAMES.iter().chain(&[h!("ax"), h!("ay")]) {
             props.InsertScalar(n, 0.0)?;
         }
+        props.InsertScalar(h!("k"), 1.0)?;
+        props.InsertVector2(h!("goal"), Vector2::default())?;
+        props.InsertScalar(h!("f"), 0.0)?;
         let expr = |e: &HSTRING| -> Result<ExpressionAnimation> {
             let x = c.CreateExpressionAnimationWithExpression(e)?;
             x.SetReferenceParameter(h!("g"), &props)?;
             Ok(x)
         };
-        const POS: &str = "Vector2(g.px - g.w * g.ax, g.py - g.h * g.ay)";
-        let pos2 = expr(&HSTRING::from(POS))?;
         let pos3 = expr(&HSTRING::from("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?;
         let size = expr(h!("Vector2(g.w, g.h)"))?;
-        let radius = expr(h!("Vector2(Min(g.r, g.h / 2), Min(g.r, g.h / 2))"))?;
-
-        let geo = c.CreateRoundedRectangleGeometry()?;
-        geo.StartAnimation(h!("Offset"), &pos2)?;
-        geo.StartAnimation(h!("Size"), &size)?;
-        geo.StartAnimation(h!("CornerRadius"), &radius)?;
 
         let root = c.CreateContainerVisual()?;
         let shadow = c.CreateSpriteVisual()?;
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
-        body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+        body.SetClip(&rounded(c, expr, ("(g.px - g.w * g.ax)", "(g.py - g.h * g.ay)"), 0.0)?)?;
         let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
         for v in [&backdrop, &tint] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
         }
-        let content = c.CreateContainerVisual()?;
-        body.Children()?.InsertAtTop(&content)?;
-        let above = c.CreateContainerVisual()?;
+        let own = Pane::new(c)?;
+        body.Children()?.InsertAtTop(&own.content)?;
 
         let rim = c.CreateShapeVisual()?;
         rim.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         let line = c.CreateRoundedRectangleGeometry()?;
         line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
         line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(1,1) * Max(0, Min(g.r, Min(g.w,g.h) / 2) - 0.5)"))?)?;
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
@@ -162,7 +225,11 @@ impl Glass {
         kids.InsertAtTop(&shadow)?;
         kids.InsertAtTop(&body)?;
         kids.InsertAtTop(&rim)?;
-        kids.InsertAtTop(&above)?;
+        kids.InsertAtTop(&own.above)?;
+        root.StartAnimation(
+            h!("TransformMatrix"),
+            &expr(h!("Matrix4x4.CreateFromTranslation(Vector3(-g.px, -g.py, 0)) * Matrix4x4.CreateFromScale(Vector3(1 + g.f, 1 - g.f, 1)) * Matrix4x4.CreateFromTranslation(Vector3(g.px, g.py, 0))"))?,
+        )?;
         root.SetIsVisible(false)?;
         Ok(Glass {
             gfx: gfx.clone(),
@@ -171,9 +238,10 @@ impl Glass {
             backdrop,
             tint,
             shadow,
+            shadow_tuning: Cell::new(None),
             rim,
-            content,
-            above,
+            own,
+            lens: RefCell::new(None),
             anchor: Cell::new((0.0, 0.0)),
             values: RefCell::new([Animated::new(0.0); 5]),
             visible: Cell::new(false),
@@ -181,6 +249,11 @@ impl Glass {
             lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
+            unit: Cell::new(0.0),
+            thick: RefCell::new(Animated::new(1.0)),
+            flex: RefCell::new(Animated::new(0.0)),
+            limber: Cell::new(1.0),
+            tinted: Cell::new(None),
         })
     }
 
@@ -201,17 +274,36 @@ impl Glass {
         Ok(x)
     }
 
+    /// Adjust the shadow without rebuilding the nine-grid brush or changing hit testing.
+    pub fn set_shadow(&self, x: f32, y: f32, opacity: f32) -> Result<()> {
+        let next = Some((x, y, opacity));
+        if self.shadow_tuning.get() != next {
+            self.props.InsertScalar(h!("shadowX"), x)?;
+            self.props.InsertScalar(h!("shadowY"), y)?;
+            self.props.InsertScalar(h!("shadowOpacity"), opacity.clamp(0.0, 1.0))?;
+            self.shadow_tuning.set(next);
+        }
+        Ok(())
+    }
+
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
+        self.unit.set(if s.flex > 0.0 { s.scale } else { 0.0 });
+        self.limber.set(s.flex);
+        self.backdrop.SetIsVisible(true)?;
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
                     // Raw blur washes colours out; put some life back.
-                    let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
-                    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-                    brush.SetSourceParameter(h!("behind"), &behind)?;
-                    self.backdrop.SetBrush(&brush)?;
+                    let saturated = || -> Result<()> {
+                        let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+                        let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
+                        let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+                        brush.SetSourceParameter(h!("behind"), &behind)?;
+                        self.backdrop.SetBrush(&brush)
+                    };
+                    // Older drivers may support host blur without supporting the colour effect.
+                    saturated().or_else(|_| self.backdrop.SetBrush(&behind))?;
                 } else {
                     self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
                 }
@@ -219,6 +311,25 @@ impl Glass {
             Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
+        let mut slot = self.lens.borrow_mut();
+        if let Some((params, wall)) = s.liquid.zip(s.wall.clone()) {
+            if let Some(l) = slot.as_mut() {
+                l.params = params;
+                l.wall = wall;
+                l.dark = p.dark;
+                l.scale = s.scale;
+                l.last = None;
+            } else {
+                *slot = Lens::new(self, params, wall, s.scale, p.dark).ok();
+            }
+        } else if let Some(l) = slot.take() {
+            self.backdrop.Parent()?.Children()?.Remove(&l.visual)?;
+            // Detach the animated visual from its swap chain before the next compositor commit.
+            let _ = l.visual.StopAnimation(h!("Scale"));
+            let _ = l.visual.StopAnimation(h!("CenterPoint"));
+            let _ = l.visual.SetBrush(None::<&CompositionBrush>);
+        }
+        drop(slot);
         if let Some(f) = &*self.frost.borrow() {
             let live = matches!(s.backdrop, Backdrop::Live);
             if live {
@@ -243,27 +354,52 @@ impl Glass {
         let tint = c.CreateLinearGradientBrush()?;
         tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+        let colors = if s.liquid.is_some() {
+            if p.dark {
+                (Color { r: 0.08, g: 0.09, b: 0.11, a: p.tint.0.a * 0.62 }, Color { r: 0.05, g: 0.06, b: 0.08, a: p.tint.1.a * 0.66 })
+            } else {
+                (Color::WHITE.alpha(p.tint.0.a * 0.50), Color::WHITE.alpha(p.tint.1.a * 0.44))
+            }
+        } else {
+            p.tint
+        };
+        let was = self.tinted.replace(Some(colors)).filter(|_| !s.fade.is_zero()).unwrap_or(colors);
+        for (at, from, to) in [(0., was.0, colors.0), (1., was.1, colors.1)] {
+            let stop = c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(to))?;
+            if from != to {
+                let a = c.CreateColorKeyFrameAnimation()?;
+                a.InsertKeyFrame(0.0, ui_color(from))?;
+                a.InsertKeyFrame(1.0, ui_color(to))?;
+                a.SetDuration(span(s.fade))?;
+                stop.StartAnimation(h!("Color"), &a)?;
+            }
+            tint.ColorStops()?.Append(&stop)?;
+        }
         self.tint.SetBrush(&tint)?;
 
-        let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
+        self.rim.SetIsVisible(self.lens.borrow().is_none())?;
+        let rim = self.light(p.rim, &[(0., 1.), (1., 0.3)], 0.)?;
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;
-        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
-        self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+        if self.shadow_tuning.get().is_none() {
+            self.set_shadow(0.0, (r * 0.18).round(), 1.0)?;
+        }
+        // Transform the cached nine-grid so its corner is the current spring
+        // radius. Cancel the scale on the inner size, not the user's offset.
+        let corner = (22.0 * s.scale).round().max(1.);
+        let k = format!("Max(0.25, Min(g.r, Min(g.w,g.h) / 2) / {corner})");
+        self.shadow.StartAnimation(h!("Scale.XY"), &expr(&HSTRING::from(format!("Vector2(1,1) * {k}")))?)?;
+        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r} * {k} + g.shadowX, g.py - g.h * g.ay - {r} * {k} + g.shadowY, 0)")))?)?;
+        self.shadow.StartAnimation(h!("Opacity"), &expr(&HSTRING::from(format!("g.shadowOpacity * Min(1, 1.35 / {k})")))?)?;
+        self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w,g.h) * (1 / {k}) + Vector2({0},{0})", r * 2.0)))?)
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
         let s = Vector2 { X: w, Y: h };
         self.rim.SetSize(s)?;
-        self.content.Parent()?.cast::<Visual>()?.SetSize(s)
+        self.backdrop.Parent()?.SetSize(s)
     }
 
     /// Tie content of size `w`×`h` to the resting point: while the glass grows from its bottom
@@ -273,6 +409,11 @@ impl Glass {
         let x = self.gfx.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3(g.px - {w} * g.ax, g.py - {h} * g.ay, 0)")))?;
         x.SetReferenceParameter(h!("g"), &self.props)?;
         v.StartAnimation(h!("Offset"), &x)
+    }
+
+    pub fn top(&self, v: &ContainerVisual, w: f32, h: f32) -> Result<()> {
+        v.SetSize(Vector2 { X: w, Y: h })?;
+        v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)
     }
 
     fn numbers(&self, s: Shape) -> [f32; 5] {
@@ -297,8 +438,38 @@ impl Glass {
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> Result<()> {
         let now = Instant::now();
         let target = self.numbers(s);
+        let unit = self.unit.get();
         let mut vals = self.values.borrow_mut();
+        let far = [2, 3].map(|i| target[i] - vals[i].target());
+        let flows = unit > 0.0 && far.iter().any(|d| d.abs() > FAR * unit);
+        let Some(on) = spring.filter(|_| flows) else {
+            drop(vals);
+            return self.glide_to(s, spring);
+        };
+        let grows = far.iter().sum::<f32>() > 0.0;
+        self.props.InsertVector2(h!("goal"), Vector2 { X: s.rect.w, Y: s.rect.h })?;
         for (i, a) in vals.iter_mut().enumerate() {
+            if a.target() == target[i] && i != 4 {
+                continue;
+            }
+            let pace = if grows { SPREADING[i] } else { GATHERING[i] };
+            let pace = 1.0 + (pace - 1.0) * self.limber.get().min(1.0);
+            let s = Spring::new(on.omega * pace, on.zeta);
+            let bulge = if i == 4 { s.kick((target[2].min(target[3]) * BULGE.0).min(BULGE.1 * unit) * self.limber.get()) } else { 0.0 };
+            launch(&self.props, NAMES[i], a, target[i], s, bulge, now)?;
+        }
+        self.swell(POURED)?;
+        self.bend(stretch(far, (target[2], target[3]), unit), on)
+    }
+    pub fn glide_to(&self, s: Shape, spring: Option<Spring>) -> Result<()> {
+        self.glide_from(Instant::now(), s, spring)
+    }
+    fn glide_from(&self, now: Instant, s: Shape, spring: Option<Spring>) -> Result<()> {
+        let target = self.numbers(s);
+        if (self.values.borrow()[2].target(), self.values.borrow()[3].target()) != (s.rect.w, s.rect.h) {
+            self.props.InsertVector2(h!("goal"), Vector2 { X: s.rect.w, Y: s.rect.h })?;
+        }
+        for (i, a) in self.values.borrow_mut().iter_mut().enumerate() {
             if a.target() == target[i] && (spring.is_some() || a.settled(now)) {
                 continue;
             }
@@ -319,8 +490,15 @@ impl Glass {
         let (ax, ay) = self.anchor.get();
         Shape { rect: rect(px - w * ax, py - h * ay, w, h), radius: r }
     }
+    /// How long until nothing of it is more than a pixel from where it belongs.
+    pub fn left(&self, now: Instant) -> Duration {
+        self.values.borrow().iter().map(|v| v.left(now, 1.0)).max().unwrap_or_default()
+    }
     pub fn settled(&self, now: Instant) -> bool {
         self.values.borrow().iter().all(|v| v.settled(now))
+    }
+    pub fn moving(&self, now: Instant) -> bool {
+        (self.visible() || self.leaving()) && !(self.settled(now) && self.flex.borrow().settled(now))
     }
     pub fn visible(&self) -> bool {
         self.visible.get()
@@ -344,6 +522,12 @@ impl Glass {
         }
         let r = self.target().rect;
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
+        if let Some(s) = on.filter(|_| self.unit.get() > 0.0) {
+            if down {
+                self.swell(PRESSED)?;
+            }
+            self.bend(if down { SQUASH } else { -SQUASH }, s)?;
+        }
         scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
     }
     /// Rise towards the pointer by `dy` pixels; 0 to lie down again.
@@ -363,22 +547,33 @@ impl Glass {
         self.anchor.get()
     }
     /// Fade and scale in from the point nearest its owner.
-    pub fn pop_in(&self, from: (f32, f32), time: Duration) -> Result<()> {
+    pub fn pop_in(&self, from: (f32, f32), time: Duration, on: Option<Spring>) -> Result<()> {
         self.show()?;
         if time.is_zero() {
             return Ok(());
+        }
+        if self.unit.get() > 0.0 && on.is_some() {
+            let full = self.target();
+            self.move_to(self.drop_at(from), None)?;
+            self.move_to(full, on)?;
+            fade(&self.root, Some(0.0), 1.0, time.mul_f32(0.6), Duration::ZERO)?;
+            return [&self.own.content, &self.own.above].into_iter().try_for_each(|v| fade(v, Some(0.0), 1.0, time * 2, time.mul_f32(0.4)));
         }
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         zoom(&self.root, Some(0.93), 1.0, time)
     }
-    pub fn pop_out(&self, time: Duration) -> Result<()> {
+    pub fn pop_out(&self, time: Duration, on: Option<Spring>) -> Result<()> {
         if time.is_zero() || !self.visible() {
             return self.hide();
         }
         self.visible.set(false);
         self.fade_until.set(Some(Instant::now() + time));
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
+        if self.unit.get() > 0.0 && on.is_some() {
+            let (r, (ax, ay)) = (self.target().rect, self.anchor.get());
+            return self.move_to(self.drop_at((r.x + r.w * ax, r.y + r.h * ay)), on);
+        }
         zoom(&self.root, None, 0.96, time)
     }
     /// On its way out, but still to be seen.
@@ -387,9 +582,10 @@ impl Glass {
     }
     /// Finish a `pop_out`. Returns when to call again.
     pub fn tick(&self, now: Instant) -> Result<Option<Instant>> {
+        let mixed = self.draw_lens(now);
         match self.fade_until.get() {
-            Some(t) if now >= t => self.hide().map(|_| None),
-            other => Ok(other),
+            Some(t) if now >= t => self.hide().map(|_| mixed),
+            other => Ok(other.into_iter().chain(mixed).min()),
         }
     }
 }
@@ -399,15 +595,7 @@ pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: 
     let from = a.value(now);
     let v = a.go(now, target, spring);
     match spring {
-        Some(s) if !a.settled(now) => {
-            let x = c.CreateSpringScalarAnimation()?;
-            x.SetDampingRatio(s.zeta)?;
-            x.SetPeriod(span(s.period()))?;
-            x.SetInitialValue(&single(from)?)?;
-            x.SetInitialVelocity(v)?;
-            x.SetFinalValue(&single(target)?)?;
-            props.StartAnimation(name, &x)
-        }
+        Some(s) if !a.settled(now) => spin(c, props, name, s, (from, v, target)),
         _ => {
             props.InsertScalar(name, target)?;
             put(props, name, target)
@@ -492,3 +680,6 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
 }
+
+#[cfg(test)]
+mod tests;

@@ -35,6 +35,42 @@ pub struct Sound {
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
 }
+impl Sound {
+    /// The mixer groups by executable on the default output. A paused session is
+    /// usable, but neither system sounds nor another active player is a fallback.
+    pub fn player_session(&self, source: &str, windows: &[crate::wins::Win]) -> Option<&Session> {
+        if source.trim().is_empty() {
+            return None;
+        }
+        let mut owners = windows.iter().filter(|w| w.aumid.eq_ignore_ascii_case(source));
+        let path = if source.contains(['\\', '/']) {
+            Some(source)
+        } else if let Some(first) = owners.next() {
+            if first.exe.is_empty() || owners.any(|w| !w.exe.eq_ignore_ascii_case(&first.exe)) {
+                return None;
+            }
+            Some(first.exe.as_str())
+        } else {
+            None
+        };
+        // Without an owning window, accept only a complete executable name,
+        // stem or known media id. Partial brand matches are unsafe for writes.
+        let aliases = [("NetEase.CloudMusic", "cloudmusic.exe"), ("GoogleChrome", "chrome.exe"), ("MicrosoftEdge", "msedge.exe"), ("Mozilla.Firefox", "firefox.exe")];
+        let name = aliases.iter().find(|(id, _)| source.eq_ignore_ascii_case(id)).map_or(source, |(_, exe)| *exe);
+        let mut matches = self.sessions.iter().filter(|s| {
+            if s.exe.is_empty() {
+                return false;
+            }
+            if let Some(path) = path {
+                return s.exe.eq_ignore_ascii_case(path);
+            }
+            let file = s.exe.rsplit(['\\', '/']).next().unwrap_or_default();
+            file.eq_ignore_ascii_case(name) || file.rsplit_once('.').is_some_and(|(stem, ext)| ext.eq_ignore_ascii_case("exe") && stem.eq_ignore_ascii_case(name))
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+}
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Refresh,
@@ -65,30 +101,62 @@ unsafe trait IPolicyConfig: IUnknown {
 }
 const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
-#[implement(IAudioEndpointVolumeCallback, IMMNotificationClient)]
-struct Listener(Sender<Cmd>);
+#[implement(IAudioEndpointVolumeCallback, IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents)]
+struct Listener(Box<dyn Fn()>);
 impl IAudioEndpointVolumeCallback_Impl for Listener_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
-        let _ = self.0.send(Cmd::Refresh);
+        self.0();
         Ok(())
     }
 }
 impl IMMNotificationClient_Impl for Listener_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
-        let _ = self.0.send(Cmd::Refresh);
+        self.0();
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        self.0();
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
-        let _ = self.0.send(Cmd::Refresh);
+        self.0();
         Ok(())
     }
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+impl IAudioSessionNotification_Impl for Listener_Impl {
+    fn OnSessionCreated(&self, _: Ref<IAudioSessionControl>) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+}
+impl IAudioSessionEvents_Impl for Listener_Impl {
+    fn OnStateChanged(&self, _: AudioSessionState) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+    fn OnSessionDisconnected(&self, _: AudioSessionDisconnectReason) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+    fn OnDisplayNameChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnIconPathChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnSimpleVolumeChanged(&self, _: f32, _: BOOL, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnChannelVolumeChanged(&self, _: u32, _: *const f32, _: u32, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> Result<()> {
         Ok(())
     }
 }
@@ -132,6 +200,44 @@ fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
         Ok(out)
     }
 }
+pub(crate) struct MusicOutput {
+    pub pid: u32,
+    pub exe: String,
+    pub active: bool,
+    pub signal: Option<bool>,
+}
+
+/// Read one level from this session's mixer meter. Mute and zero app volume
+/// make a low reading ambiguous; neither is a pause command.
+fn signal(c: &IAudioSessionControl2, v: &ISimpleAudioVolume) -> Option<bool> {
+    unsafe {
+        if v.GetMute().ok()?.as_bool() || v.GetMasterVolume().ok()? <= 0.0 {
+            return None;
+        }
+        Some(c.cast::<IAudioMeterInformation>().ok()?.GetPeakValue().ok()? > 0.0)
+    }
+}
+
+/// Scan all playback endpoints: a music player can use a non-default device.
+pub(crate) fn music_outputs(accept: impl Fn(&str) -> bool, meter: impl Fn(&str) -> bool) -> Result<Vec<MusicOutput>> {
+    let mut out = Vec::new();
+    unsafe {
+        let devices = enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..devices.GetCount()? {
+            let Ok(d) = devices.Item(i) else { continue };
+            for (c, v, exe) in controls(&d).unwrap_or_default() {
+                if !accept(&exe) {
+                    continue;
+                }
+                let Ok(pid) = c.GetProcessId() else { continue };
+                let active = c.GetState().is_ok_and(|x| x == AudioSessionStateActive);
+                let signal = if active && meter(&exe) { signal(&c, &v) } else { None };
+                out.push(MusicOutput { pid, exe, active, signal });
+            }
+        }
+    }
+    Ok(out)
+}
 fn sessions(d: &IMMDevice) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
     for (c, v, exe) in controls(d).unwrap_or_default() {
@@ -147,14 +253,59 @@ fn sessions(d: &IMMDevice) -> Vec<Session> {
     out
 }
 
+/// Tracks which programs use a microphone.
+pub struct Ears {
+    e: IMMDeviceEnumerator,
+    listener: ComObject<Listener>,
+    /// Our event subscriptions. Must be kept alive, and renewed on each call to `recording`.
+    held: Vec<(IAudioSessionManager2, Vec<Control>)>,
+}
+impl Ears {
+    /// `changed` is called on other threads and must return at once. After it, ask `recording` again.
+    pub fn new(changed: impl Fn() + 'static) -> Result<Ears> {
+        let ears = Ears { e: enumerator()?, listener: ComObject::new(Listener(Box::new(changed))), held: vec![] };
+        unsafe { ears.e.RegisterEndpointNotificationCallback(&ears.listener.to_interface::<IMMNotificationClient>())? };
+        Ok(ears)
+    }
+    /// Register before reading so we don't miss any events.
+    pub fn recording(&mut self) -> Vec<String> {
+        let (on_new, on_state): (IAudioSessionNotification, IAudioSessionEvents) = (self.listener.to_interface(), self.listener.to_interface());
+        let mut out = vec![];
+        unsafe {
+            for (m, list) in self.held.drain(..) {
+                let _ = m.UnregisterSessionNotification(&on_new);
+                list.iter().for_each(|c| drop(c.0.UnregisterAudioSessionNotification(&on_state)));
+            }
+            let Ok(all) = self.e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return out };
+            for d in (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.Item(i).ok()) {
+                let Ok(m) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let _ = m.RegisterSessionNotification(&on_new);
+                // Looks unused, but Windows only reports new sessions after we've counted the existing ones...
+                let _ = m.GetSessionEnumerator().and_then(|l| l.GetCount());
+                let list = controls(&d).unwrap_or_default();
+                list.iter().for_each(|c| drop(c.0.RegisterAudioSessionNotification(&on_state)));
+                out.extend(sessions(&d).into_iter().filter(|s| s.playing && !s.exe.is_empty()).map(|s| s.exe));
+                self.held.push((m, list));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("sound", move || unsafe {
         let Ok(e) = enumerator() else { return };
-        let on_volume: IAudioEndpointVolumeCallback = Listener(own.clone()).into();
-        let on_device: IMMNotificationClient = Listener(own.clone()).into();
+        let refresh = || {
+            let own = own.clone();
+            Listener(Box::new(move || drop(own.send(Cmd::Refresh))))
+        };
+        let on_volume: IAudioEndpointVolumeCallback = refresh().into();
+        let on_device: IMMNotificationClient = refresh().into();
         let _ = e.RegisterEndpointNotificationCallback(&on_device);
         let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
         let mut last = Sound::default();
@@ -259,72 +410,197 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
 
-/// Listen to what is being played and report how loud each band is, about 30 times a second.
-/// Only the loudness leaves this function; the sound itself is thrown away.
-pub fn listen(post: Post<[f32; BANDS]>) {
+/// Match the media identity to the process that actually owns the audio
+/// session, which may be a browser's audio service rather than its UI.
+fn matches_player(source: &str, exe: &str) -> bool {
+    if source.is_empty() || exe.is_empty() {
+        return false;
+    }
+    if source.eq_ignore_ascii_case(exe) {
+        return true;
+    }
+    if source.contains(['\\', '/']) {
+        return false;
+    }
+    let stem = crate::util::file_stem(exe).to_ascii_lowercase();
+    let id = source.to_ascii_lowercase();
+    if id == stem || id == format!("{stem}.exe") {
+        return true;
+    }
+    match stem.as_str() {
+        "chrome" => id == "googlechrome" || id.starts_with("chrome."),
+        "msedge" => id == "microsoftedge" || id.starts_with("msedge.") || id.starts_with("microsoft.microsoftedge_"),
+        "firefox" => id.starts_with("mozilla.firefox"),
+        "cloudmusic" => id.contains("cloudmusic"),
+        "spotify" => id.starts_with("spotify"),
+        "qqmusic" => id.contains("qqmusic"),
+        _ => false,
+    }
+}
+fn player_pid(source: &str) -> Option<u32> {
+    let mut matches = Vec::new();
+    for MusicOutput { pid, exe, active, .. } in music_outputs(|_| true, |_| false).ok()? {
+        if pid != 0 && active && (matches_player(source, &exe) || crate::wins::process_aumid(pid).is_some_and(|s| !s.is_empty() && source.eq_ignore_ascii_case(&s))) {
+            matches.push(pid);
+        }
+    }
+    matches.sort_unstable();
+    matches.dedup();
+    // Do not guess between unrelated profiles, or fall back to the system mix.
+    if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activated(Sender<()>);
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+fn process_client(pid: u32) -> Result<IAudioClient> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::System::Com::StructuredStorage::*;
+    use windows::Win32::System::Variant::VT_BLOB;
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: pid, ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE },
+        },
+    };
+    let blob = BLOB { cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast() };
+    // The BLOB borrows our stack, so it must not be freed by PropVariantClear.
+    let args =
+        ManuallyDrop::new(PROPVARIANT { Anonymous: PROPVARIANT_0 { Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 { vt: VT_BLOB, Anonymous: PROPVARIANT_0_0_0 { blob }, ..Default::default() }) } });
+    let (tx, rx) = channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = Activated(tx).into();
+    unsafe {
+        let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*args), &handler)?;
+        rx.recv_timeout(Duration::from_secs(4)).map_err(|_| Error::from(windows::Win32::Foundation::E_FAIL))?;
+        let (mut status, mut it) = (HRESULT(0), None);
+        op.GetActivateResult(&mut status, &mut it)?;
+        status.ok()?;
+        it.ok_or_else(|| Error::from(windows::Win32::Foundation::E_FAIL))?.cast()
+    }
+}
+
+pub fn listen(source: String, post: Post<(u32, [f32; BANDS])>) -> u32 {
     let me = LISTENING.fetch_add(1, Relaxed) + 1;
     crate::util::thread("levels", move || {
         while LISTENING.load(Relaxed) == me {
-            // The output may change or vanish; start over with whatever is there.
-            let _ = capture(me, &post);
-            std::thread::sleep(Duration::from_millis(500));
+            if let Some(pid) = player_pid(&source) {
+                let _ = capture(me, &source, pid, &post);
+            }
+            post((me, [0.; BANDS]));
+            std::thread::sleep(Duration::from_millis(1100));
         }
     });
+    me
 }
 pub fn stop_listening() {
     LISTENING.fetch_add(1, Relaxed);
 }
 
 const N: usize = 1024;
-fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
+fn start_capture(pid: u32) -> Result<(IAudioClient, IAudioCaptureClient)> {
     unsafe {
-        let d = enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
-        let f = c.GetMixFormat()?;
-        let (channels, rate, bits) = ((*f).nChannels as usize, (*f).nSamplesPerSec as f32, (*f).wBitsPerSample);
-        let r = c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, f, None);
-        CoTaskMemFree(Some(f as _));
-        r?;
-        // The shared mix is always 32-bit float.
-        if bits != 32 || channels == 0 {
-            return Ok(());
-        }
+        let c = process_client(pid)?;
+        let f = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 2, nSamplesPerSec: 44100, nAvgBytesPerSec: 176400, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
+        c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2_000_000, 0, &f, None)?;
         let cap: IAudioCaptureClient = c.GetService()?;
         c.Start()?;
+        Ok((c, cap))
+    }
+}
+fn capture(me: u32, source: &str, pid: u32, post: &Post<(u32, [f32; BANDS])>) -> Result<()> {
+    unsafe {
+        let (c, cap) = start_capture(pid)?;
+        let mut check = std::time::Instant::now();
+        let channels = 2;
+        let rate = 44100.;
         let mut ring = vec![0f32; N];
         let mut at = 0;
-        let mut out = [0f32; BANDS];
-        let mut quiet = 0;
+        let mut dance = Dance::default();
         while LISTENING.load(Relaxed) == me {
             std::thread::sleep(Duration::from_millis(33));
+            if check.elapsed() >= Duration::from_secs(2) {
+                if player_pid(source) != Some(pid) {
+                    break;
+                }
+                check = std::time::Instant::now();
+            }
             let mut any = false;
             while cap.GetNextPacketSize()? > 0 {
                 let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null();
                 for i in 0..n as usize {
-                    let s = if silent { 0.0 } else { (0..channels).map(|k| *(p as *const f32).add(i * channels + k)).sum::<f32>() / channels as f32 };
+                    let s = if silent { 0.0 } else { (0..channels).map(|k| *(p as *const i16).add(i * channels + k) as f32 / 32768.).sum::<f32>() / channels as f32 };
                     ring[at] = s;
                     at = (at + 1) % N;
                 }
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
-            let now = if any { bands(&ring, at, rate) } else { [0.0; BANDS] };
-            for (o, n) in out.iter_mut().zip(now) {
-                // Up at once, down gently.
-                *o = if n > *o { *o + (n - *o) * 0.65 } else { *o * 0.80 + n * 0.20 };
-            }
-            quiet = if out.iter().all(|v| *v < 0.01) { quiet + 1 } else { 0 };
-            if quiet < 4 {
-                post(out);
+            if let Some(levels) = dance.step(if any { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
+                if LISTENING.load(Relaxed) == me {
+                    post((me, levels));
+                }
             }
         }
         c.Stop()
     }
 }
 
-/// Loudness of five bands, 0–1, from the last `N` samples.
+const SILENCE: f32 = -120.0;
+/// How far below its loudest moments a band can drop before its bar lies flat, in dB. Music as it is sold today stays
+/// within a few dB, so measured against full scale the bars would hardly move.
+const SPAN: f32 = 22.0;
+/// Anything whose peaks are lower than this is shown as quiet, not blown up.
+const FAINT: f32 = -38.0;
+
+/// Turns loudness into the height of the bars.
+struct Dance {
+    /// The loudest each band has been lately.
+    top: [f32; BANDS],
+    out: [f32; BANDS],
+    quiet: u32,
+}
+impl Default for Dance {
+    fn default() -> Dance {
+        Dance { top: [FAINT; BANDS], out: [0.0; BANDS], quiet: 0 }
+    }
+}
+impl Dance {
+    /// Called about 30 times a second. `None`: still flat, nothing new to show.
+    fn step(&mut self, db: [f32; BANDS]) -> Option<[f32; BANDS]> {
+        for (t, db) in self.top.iter_mut().zip(db) {
+            // It takes some ten seconds to get used to a quieter song.
+            *t = (*t - 0.1).max(db).max(FAINT);
+        }
+        let loudest = self.top.iter().copied().fold(FAINT, f32::max);
+        for ((o, db), t) in self.out.iter_mut().zip(db).zip(self.top) {
+            // Mostly against its own peaks, and a little against the loudest band, so that a deep voice still looks deep.
+            let top = t * 0.8 + loudest * 0.2;
+            let now = ((db - top) / SPAN + 1.0).clamp(0.0, 1.0);
+            // Up at once, down gently.
+            *o = if now > *o { *o + (now - *o) * 0.65 } else { *o * 0.7 + now * 0.3 };
+        }
+        if self.out.iter().all(|v| *v < 0.01) {
+            self.out = [0.0; BANDS];
+            self.quiet = self.quiet.saturating_add(1);
+        } else {
+            self.quiet = 0;
+        }
+        (self.quiet <= 1).then_some(self.out)
+    }
+}
+
+/// Loudness of five bands in dB, from the last `N` samples.
 fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
     let mut re: Vec<f32> = (0..N).map(|i| ring[(at + i) % N] * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())).collect();
     let mut im = vec![0f32; N];
@@ -335,8 +611,7 @@ fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
         let (lo, hi) = (i(EDGES[b]), i(EDGES[b + 1]).max(i(EDGES[b]) + 1));
         let peak = (lo..hi).map(|k| re[k].hypot(im[k])).fold(0.0, f32::max) / (N as f32 / 4.0);
         // Music gets quieter towards the treble; lift it so that all bars dance.
-        let db = 20.0 * (peak * (1.0 + b as f32 * 0.9)).max(1e-6).log10();
-        ((db + 52.0) / 46.0).clamp(0.0, 1.0)
+        20.0 * (peak * (1.0 + b as f32 * 0.9)).max(1e-6).log10()
     })
 }
 fn fft(re: &mut [f32], im: &mut [f32]) {
@@ -375,6 +650,129 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mixer(paths: &[&str]) -> Sound {
+        let sessions = paths.iter().map(|&exe| Session { exe: exe.into(), volume: 0.4, muted: false, playing: true }).collect();
+        Sound { device: "speakers".into(), sessions, ..Default::default() }
+    }
+
+    #[test]
+    fn app_volume_uses_the_selected_path_even_when_paused() {
+        let mut sound = mixer(&["", r"C:\Browser\chrome.exe", r"D:\音乐\CloudMusic.exe", r"C:\Other\cloudmusic.exe"]);
+        sound.sessions[2].playing = false;
+        assert_eq!(sound.player_session(r"d:\音乐\CLOUDMUSIC.EXE", &[]), Some(&sound.sessions[2]));
+        assert_eq!(sound.player_session("Chrome", &[]), Some(&sound.sessions[1]));
+        assert!(sound.player_session(r"E:\Missing\cloudmusic.exe", &[]).is_none());
+        assert!(sound.player_session("NetEase.CloudMusic", &[]).is_none());
+        assert!(sound.player_session("CloudMusic.exe", &[]).is_none());
+        sound.sessions.pop();
+        assert_eq!(sound.player_session("NetEase.CloudMusic", &[]), Some(&sound.sessions[2]));
+        assert_eq!(sound.player_session("cloudmusic.exe", &[]), Some(&sound.sessions[2]));
+    }
+
+    #[test]
+    fn app_volume_never_guesses_an_unrelated_or_system_session() {
+        let sound = mixer(&["", r"C:\Music\cloudmusic.exe"]);
+        for id in ["", " ", "Spotify", "NetEase", "NetEase.Mail", "Other.CloudMusic.Helper"] {
+            assert!(sound.player_session(id, &[]).is_none(), "{id}");
+        }
+        assert!(Sound::default().player_session("NetEase.CloudMusic", &[]).is_none());
+    }
+
+    #[test]
+    fn app_volume_requires_an_unambiguous_owner_for_a_native_media_id() {
+        let sound = mixer(&[r"D:\Music\CloudMusic.exe", r"E:\Music\CloudMusic.exe"]);
+        let window = |exe: &str| crate::wins::Win { hwnd: 1, title: String::new(), aumid: "NetEase.CloudMusic".into(), exe: exe.into(), pid: 1, minimized: false, monitor: 0 };
+        let mut windows = [window(&sound.sessions[0].exe), window(&sound.sessions[0].exe)];
+        assert_eq!(sound.player_session("netease.cloudmusic", &windows), Some(&sound.sessions[0]));
+        windows[1] = window(&sound.sessions[1].exe);
+        assert!(sound.player_session("NetEase.CloudMusic", &windows).is_none());
+        let missing = window(r"C:\Missing\CloudMusic.exe");
+        assert!(mixer(&[&sound.sessions[0].exe]).player_session("NetEase.CloudMusic", &[missing]).is_none());
+    }
+
+    #[test]
+    fn player_routing() {
+        assert!(matches_player("Chrome", r"C:\Browser\chrome.exe"));
+        assert!(matches_player("NetEase.CloudMusic", r"D:\Music\cloudmusic.exe"));
+        assert!(!matches_player("Chrome", r"C:\Browser\msedge.exe"));
+        assert!(!matches_player(r"D:\App\music.exe", r"C:\Other\music.exe"));
+    }
+    #[test]
+    #[ignore = "needs Windows process loopback"]
+    fn isolated_client() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (c, cap) = start_capture(std::process::id()).unwrap();
+        std::thread::sleep(Duration::from_millis(105));
+        unsafe {
+            let _ = cap.GetNextPacketSize().unwrap();
+            c.Stop().unwrap();
+        }
+    }
+    #[test]
+    #[ignore = "Windows with a render endpoint; emits a brief low-level test signal"]
+    fn process_isolation() {
+        // Use a second copy of this test as the silent process. Do not sample other apps.
+        if std::env::var_os("SMOOTH_SILENT_CHILD").is_some() {
+            std::thread::sleep(Duration::from_millis(1200));
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "audio::tests::process_isolation", "--ignored"]).env("SMOOTH_SILENT_CHILD", "1").spawn().unwrap();
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn PlaySoundW(sound: *const u8, module: isize, flags: u32) -> i32;
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let (a, audio) = start_capture(std::process::id()).unwrap();
+            let (b, other) = start_capture(child.id()).unwrap();
+            let size = 22050u32;
+            let mut wave = b"RIFF".to_vec();
+            wave.extend((size + 36).to_le_bytes());
+            wave.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            wave.extend(44100u32.to_le_bytes());
+            wave.extend(88200u32.to_le_bytes());
+            wave.extend(b"\x02\0\x10\0data");
+            wave.extend(size.to_le_bytes());
+            for i in 0..size / 2 {
+                wave.extend(((6. * (i as f32 * std::f32::consts::TAU / 63.).sin()) as i16).to_le_bytes());
+            }
+            let t = std::thread::spawn(move || PlaySoundW(wave.as_ptr(), 0, 6));
+            let mut amplitude = [0.0f32; 2];
+            for _ in 0..18 {
+                std::thread::sleep(Duration::from_millis(30));
+                for (idx, cap) in [&audio, &other].into_iter().enumerate() {
+                    while cap.GetNextPacketSize().unwrap() > 0 {
+                        let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+                        cap.GetBuffer(&mut p, &mut n, &mut flags, None, None).unwrap();
+                        if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && !p.is_null() {
+                            // PCM conversion can dither digital silence by one bit.
+                            // Compare the amplitude at 700 Hz over full cycles.
+                            for chunk in std::slice::from_raw_parts(p.cast::<i16>(), n as usize * 2).as_chunks::<126>().0 {
+                                let mut x = 0.;
+                                let mut y = 0.;
+                                for (i, pair) in chunk.as_chunks::<2>().0.iter().enumerate() {
+                                    let (sin, cos) = (i as f32 * std::f32::consts::TAU / 63.).sin_cos();
+                                    x += sin * pair[0] as f32;
+                                    y += cos * pair[0] as f32;
+                                }
+                                amplitude[idx] = amplitude[idx].max(2. * x.hypot(y) / 63.);
+                            }
+                        }
+                        cap.ReleaseBuffer(n).unwrap();
+                    }
+                }
+            }
+            assert_ne!(t.join().unwrap(), 0);
+            a.Stop().unwrap();
+            b.Stop().unwrap();
+            eprintln!("700 Hz signal / silent sibling = {amplitude:?}");
+            assert!(amplitude[0] > 3. && amplitude[1] < 0.75);
+        }
+        assert!(child.wait().unwrap().success());
+    }
     #[test]
     fn a_tone_lights_up_its_band() {
         for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {
@@ -383,6 +781,28 @@ mod tests {
             let top = (0..BANDS).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
             assert_eq!(top, band, "{hz} Hz: {b:?}");
         }
-        assert_eq!(bands(&vec![0.0; N], 0, 48000.0), [0.0; BANDS]);
+        assert!(bands(&vec![0.0; N], 0, 48000.0).iter().all(|db| *db < SILENCE + 1.0));
+    }
+    #[test]
+    fn silence_settles_to_exact_zero_and_goes_idle() {
+        let mut d = Dance { out: [0.8, 0.6, 0.9, 0.4, 0.5], ..Default::default() };
+        let sent: Vec<_> = (0..40).filter_map(|_| d.step([SILENCE; BANDS])).collect();
+        assert_eq!(sent.last().copied(), Some([0.0; BANDS]));
+        assert_eq!(d.step([SILENCE; BANDS]), None);
+    }
+    #[test]
+    fn the_bars_move_as_much_in_a_quiet_song_as_in_a_loud_one() {
+        // A beat twice a second that falls by 12 dB in between, after the bars got used to a loud one.
+        let swing = |level: f32| {
+            let mut d = Dance { top: [0.0; BANDS], ..Default::default() };
+            let heights: Vec<f32> = (0..900).filter_map(|i| d.step([level - (i % 15) as f32 * 0.8; BANDS])).skip(600).map(|v| v[0]).collect();
+            heights.iter().copied().fold(0.0, f32::max) - heights.iter().copied().fold(1.0, f32::min)
+        };
+        let (loud, quiet) = (swing(-6.0), swing(-26.0));
+        assert!(loud > 0.25 && (loud - quiet).abs() < 0.05, "{loud} {quiet}");
+        // But a whisper stays a whisper.
+        let mut d = Dance::default();
+        let v = (0..90).filter_map(|_| d.step([-55.0; BANDS])).last().unwrap();
+        assert!(v[0] < 0.3, "{v:?}");
     }
 }

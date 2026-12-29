@@ -306,15 +306,16 @@ impl App {
         self.stop_flight();
         let b = Bitmap::new(p.w, p.h, p.bgra);
         self.st.icons.borrow_mut().insert(format!("{BIG}{path}"), Some(b.clone()));
-        if self.st.toast.as_ref().is_some_and(|t| t.note.aumid.starts_with(SNIPPING)) {
-            self.st.toast = None;
+        self.st.pending_toasts.retain(|t| !t.note.aumid.starts_with(SNIPPING));
+        if let Some(t) = self.st.toast.as_ref().filter(|t| t.note.aumid.starts_with(SNIPPING)) {
+            self.st.finish_toast(t.note.id);
         }
         // The old one makes room.
         if self.panel() == Some(&What::Shot) {
             self.close(false);
         }
         let away = !self.motion.flight().is_zero();
-        let until = now + Duration::from_secs(self.st.cfg.alerts.seconds as u64) + self.motion.flight();
+        let until = now + Duration::from_secs(if self.st.cfg.alerts.seconds == 0 { 6 } else { self.st.cfg.alerts.seconds.into() }) + self.motion.flight();
         self.st.shot = Some(Shot { id, until, away });
         self.flight = away.then(|| Flight { picture: b, at: self.pointer(), width: 230.0, fresh: true });
         self.dirty |= topic::PILL | topic::NOTES;
@@ -409,7 +410,7 @@ impl App {
                     p.stroke(a, 12.0, 1.0, st.pal.line);
                 }
                 None => {
-                    let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h });
+                    let mut ui = Ui::new(p, st, &st.pal, crate::ui::Ctx { flat: false, apps: 0, monitor, w, h });
                     let c = ui.c;
                     ui.p.fill(a, 13.0, if c.dark { smooth_core::color::rgb(0x26262b) } else { smooth_core::color::rgb(0xf6f6f8) });
                     let mut r = a.inset(7.0, 7.0);
