@@ -20,6 +20,9 @@
   <img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="GPL-3.0">
 </p>
 
+<br />
+<img src="docs/images/ru/smooth-u-01-bar-ru.png" alt="Smooth U — Bypass Edition вся панель" width="880" />
+
 </div>
 
 ---
@@ -27,6 +30,14 @@
 ## ✨ Что внутри
 
 ### Остров обхода (`[ 🛡 VPN | ⚡ | ✈ WS ]`)
+
+<table>
+  <tr>
+    <td align="center"><b>VPN (Xray-core)</b><br /><img src="docs/images/ru/smooth-u-02-vpn-ru.png" alt="VPN menu" /></td>
+    <td align="center"><b>Zapret (winws2)</b><br /><img src="docs/images/ru/smooth-u-03-zapret-ru.png" alt="Zapret menu" /></td>
+    <td align="center"><b>Telegram WS Proxy</b><br /><img src="docs/images/ru/smooth-u-04-tg-ws-ru.png" alt="TG WS menu" /></td>
+  </tr>
+</table>
 
 Все инструменты обхода собраны на одном компактном острове на панели — **`[ 🛡 VPN | ⚡ | ✈ WS ]`** — а установка, обновление и настройка выполняются во вкладке **Настройки → Обход**. Как и любой другой островок **Smooth U**, его можно перетаскивать на карточках предпросмотра и двигать по горизонтали в **Настройки → Панель**.
 
@@ -74,6 +85,7 @@
 
 1. Скачайте `smooth.exe` со страницы [Releases](https://github.com/mrn1kel21/smooth-bypass/releases) и запустите.
 2. Откройте **Настройки → Обход** (ПКМ по панели → Настройки).
+![Настройки → Обход](docs/images/ru/smooth-u-05-settings-ru.png)
 3. Нажмите **«Скачать»** рядом с нужными компонентами:
    - **Xray-core** — для VPN (`v26.11.9`);
    - **Zapret** — скачается в `%LOCALAPPDATA%\Smooth U\zapret` *(или нажмите **«Обзор…»**, чтобы выбрать свою папку)*;
