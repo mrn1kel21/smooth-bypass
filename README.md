@@ -21,7 +21,7 @@
 </p>
 
 <br />
-<img src="docs/images/en/smooth-u-01-bar-en.png" alt="Smooth U — Bypass Edition full bar" width="880" />
+<img src="docs/images/en/smooth-u-01-bar-en.jpg" alt="Smooth U — Bypass Edition full bar" width="880" />
 
 </div>
 
@@ -33,9 +33,9 @@
 
 <table>
   <tr>
-    <td align="center"><b>VPN (Xray-core)</b><br /><img src="docs/images/en/smooth-u-02-vpn-en.png" alt="VPN menu" /></td>
-    <td align="center"><b>Zapret (winws2)</b><br /><img src="docs/images/en/smooth-u-03-zapret-en.png" alt="Zapret menu" /></td>
-    <td align="center"><b>Telegram WS Proxy</b><br /><img src="docs/images/en/smooth-u-04-tg-ws-en.png" alt="TG WS menu" /></td>
+    <td align="center"><b>VPN (Xray-core)</b><br /><img src="docs/images/en/smooth-u-02-vpn-en.jpg" alt="VPN menu" /></td>
+    <td align="center"><b>Zapret (winws2)</b><br /><img src="docs/images/en/smooth-u-03-zapret-en.jpg" alt="Zapret menu" /></td>
+    <td align="center"><b>Telegram WS Proxy</b><br /><img src="docs/images/en/smooth-u-04-tg-ws-en.jpg" alt="TG WS menu" /></td>
   </tr>
 </table>
 
@@ -85,7 +85,7 @@ Because this fork is built directly on **[Walifun/Smooth-U](https://github.com/W
 
 1. Download `smooth.exe` from [Releases](https://github.com/mrn1kel21/smooth-bypass/releases) and run it.
 2. Open **Settings → Bypass** (right-click the bar → Settings).
-![Settings → Bypass](docs/images/en/smooth-u-05-settings-en.png)
+![Settings → Bypass](docs/images/en/smooth-u-05-settings-en.jpg)
 3. Click **Download now** next to the components you need:
    - **Xray-core** — required for VPN (`v26.11.9`);
    - **Zapret** — installs to `%LOCALAPPDATA%\Smooth U\zapret` *(or click **Browse…** to select an existing folder)*;
